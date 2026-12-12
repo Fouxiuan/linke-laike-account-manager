@@ -11,9 +11,10 @@ npm install
 npm run dev
 ```
 
-检查与生产构建：
+检查需要 Python 3.12 或 3.13 及 openpyxl。将 Python 加入 `PATH`，或将 `WEEKLY_TEST_PYTHON` 设为解释器的绝对路径。测试会读取当前检出目录的 `.local/weekly-python`。如需复用其他检出目录中已安装的依赖，可将该依赖目录的绝对路径加入 `PYTHONPATH`。
 
 ```powershell
+python -m pip install --target .local/weekly-python openpyxl==3.1.5
 npm test
 npm run check
 npm run build
@@ -37,7 +38,7 @@ python -m pip install --target .local/weekly-python -r desktop/weekly/requiremen
 
 同一 Base 请一次只用一个客户端发布。飞书发布记录无法提供跨客户端的原子锁。遇到「更新中」或「待恢复」，请在原客户端恢复原发布。跨周恢复完成后，应用会重新判断该 Base 已核验的新周能否发布。
 
-`npm run check` 验证账号服务、周报页面边界并构建界面。用已安装 openpyxl 的 Python 执行 `python -B test/weekly_data_test.py` 可验证工作簿、合并和字段类型。
+`npm test` 和 `npm run check` 均先构建界面，再运行 Node 测试（含桌面周报合成飞书测试和 Python unittest）。`npm run check` 还检查桌面脚本语法。
 
 ## 行为边界
 

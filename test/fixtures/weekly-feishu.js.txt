@@ -37,7 +37,7 @@ if (process.argv[2] === 'base') {
       assert.equal(table, 'summary');
       assert.equal(body.type, 'text');
       assert.ok(!state.fields[table].some(field => field.name === body.name));
-      state.fields[table].push(body);
+      state.fields[table].push({ ...body, id: `created:${body.name}` });
       data = {};
       break;
     case 'table-copy':
@@ -69,6 +69,9 @@ if (process.argv[2] === 'base') {
         const written = { ...fields };
         if (state.ignoreGmv) delete written.支付GMV;
         Object.assign(rows[record], written);
+      }
+      if (table === 'summary' && state.replaceSummaryFieldOnUpdate) {
+        state.fields[table].find(field => field.name === state.replaceSummaryFieldOnUpdate).id = 'replacement';
       }
       data = {};
       break;

@@ -12,8 +12,8 @@
     "dev": "node desktop/dev.mjs",
     "build": "vite build --config desktop/vite.config.mjs",
     "start": "vite build --config desktop/vite.config.mjs && electron .",
-    "test": "node --test",
-    "check": "node --check desktop/main.mjs && node --check desktop/account-service.mjs && node --check desktop/account-store.mjs && node --check desktop/secure-store.mjs && node --check desktop/edge-cdp.mjs && node --check desktop/platforms.mjs && node --check desktop/profile-ops.mjs && node --check desktop/dev.mjs && node --check desktop/vite.config.mjs && node --check desktop/preload.cjs && node --test && vite build --config desktop/vite.config.mjs"
+    "test": "npm run build && node --test",
+    "check": "node --check desktop/main.mjs && node --check desktop/account-service.mjs && node --check desktop/account-store.mjs && node --check desktop/secure-store.mjs && node --check desktop/edge-cdp.mjs && node --check desktop/platforms.mjs && node --check desktop/profile-ops.mjs && node --check desktop/dev.mjs && node --check desktop/vite.config.mjs && node --check desktop/preload.cjs && npm test"
   },
   "dependencies": {
     "antd": "^6.6.2",

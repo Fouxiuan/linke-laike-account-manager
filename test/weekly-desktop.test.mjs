@@ -4,11 +4,31 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import test from 'node:test';
 import { WeeklyError, WeeklyReports } from '../desktop/weekly.mjs';
 
-const python = process.env.WEEKLY_TEST_PYTHON;
+const pythonOverride = process.env.WEEKLY_TEST_PYTHON;
+if (pythonOverride !== undefined && !isAbsolute(pythonOverride)) {
+  throw new Error('WEEKLY_TEST_PYTHON must be an absolute path to Python.');
+}
+const pythonEnv = { ...process.env,
+  PYTHONPATH: [join(import.meta.dirname, '../.local/weekly-python'), process.env.PYTHONPATH].filter(Boolean).join(delimiter) };
+let python;
+try {
+  python = execFileSync(pythonOverride ?? 'python', ['-B', '-X', 'utf8', '-c',
+    'import sys, openpyxl; print(sys.executable)'], { env: pythonEnv, encoding: 'utf8', windowsHide: true }).trim();
+  assert.ok(isAbsolute(python), 'Python must resolve to an absolute executable path.');
+} catch (error) {
+  throw new Error('Weekly tests require Python and openpyxl. See README.md for installation and WEEKLY_TEST_PYTHON.',
+    { cause: error });
+}
+
+test('Python 周报 unittest 通过', () => {
+  execFileSync(python, ['-B', '-X', 'utf8', join(import.meta.dirname, 'weekly_data_test.py')],
+    { env: pythonEnv, windowsHide: true, stdio: 'inherit' });
+});
+
 const base = 'SyntheticWeeklyBase12345';
 const merchant = '1234567890123456789';
 const account = '00000000-0000-4000-8000-000000000001';
@@ -33,7 +53,7 @@ const summaryFields = [
   '门店名称', '门店ID', '门店经营分', '支付GMV', '核销GMV', '退款GMV', '直播支付GMV', '视频直接支付GMV',
   '服务商预估佣金', '是否动销', '直播核销GMV', '视频核销GMV', '扫码动销门店数', '视频种草支付GMV',
   '视频总支付GMV', '是否参与超值券', '是否配置获客卡专享价', '核销券数',
-].map(name => ({ name, type: name === '支付GMV' ? 'number' : 'text' }));
+].map(name => ({ id: `summary:${name}`, name, type: name === '支付GMV' ? 'number' : 'text' }));
 const rawMetrics = summaryFields.slice(2).map(({ name }) => name === '门店经营分' ? '商家经营分' : name);
 
 async function fixture(t) {
@@ -69,7 +89,8 @@ sheet = book.active
 for row in json.loads(sys.argv[2]):
     sheet.append(row)
 book.save(sys.argv[1])
-`, file, JSON.stringify([headers, ...rows])], { windowsHide: true });
+`, file, JSON.stringify([headers, ...rows])], { env: { ...process.env, PYTHONPATH: pythonEnv.PYTHONPATH },
+      windowsHide: true });
     return { file, count };
   }
   const { file } = makeOriginal('raw.xlsx', ['商家ID', '商家名称', '支付GMV'], [[merchant, '测试门店', 0]]);
@@ -106,7 +127,7 @@ book.save(sys.argv[1])
   const state = {
     blocks: [{ id: 'folder', name: '周数据', type: 'folder' },
       { id: 'existing', name: '1204-1210周数据', type: 'table', parent_id: 'folder' },
-      { id: 'summary', name: '周数据最新汇总', type: 'table' }],
+      { id: 'summary', name: '周数据最新汇总', type: 'table' }, { id: 'master', name: '门店主表', type: 'table' }],
     fields: { existing: [...weekFields, ...rawMetrics.filter(name => name !== '支付GMV').map(name => ({ name, type: 'text' }))],
       master: [{ id: 'dec', name: '12月运营' }], summary: summaryFields },
     rows: { existing: { rec1: { 商家ID: merchant, 商家名称: '测试门店', 统计区间: range, 支付GMV: 52, 人工: '保留' } },
@@ -133,7 +154,7 @@ async function readyPublication(t) {
     [merchant, '测试门店', '-', 0], ['22', '新增门店', 80, 23],
   ]));
   const state = await getFeishu();
-  state.fields.summary.push({ name: '人工', type: 'text' }, { name: '统计区间', type: 'text' });
+  state.fields.summary.push({ name: '人工', type: 'text' }, { id: 'summary:统计区间', name: '统计区间', type: 'text' });
   state.rows.summary.rec1.人工 = '原值';
   state.rows.master.new = { 门店名字: '新增门店' };
   await setFeishu(state);
@@ -143,7 +164,7 @@ async function readyPublication(t) {
   return { ...context, request: { id: batch.id, confirmation } };
 }
 
-test('首次发布须确认预览，只更新原汇总的变更字段，回读后整期可用', { skip: !python }, async t => {
+test('首次发布须确认预览，只更新原汇总的变更字段，回读后整期可用', async t => {
   const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
   await assert.rejects(reports.publishSummary({ id: request.id }), /确认/);
   const state = await getFeishu();
@@ -174,7 +195,7 @@ const nextRange = '2026-12-11至2026-12-17';
 const publicationWrites = state => state.requests.filter(item =>
   ['summary', 'publications'].includes(item.table) && !item.command.endsWith('-list'));
 
-test('新周明细回读后自动发布，沿用远端单行记录和原汇总表', { skip: !python }, async t => {
+test('新周明细回读后自动发布，沿用远端单行记录和原汇总表', async t => {
   const { reports, request, root, getFeishu, setFeishu } = await readyPublication(t);
   const first = await reports.publishSummary(request);
   const state = await getFeishu();
@@ -200,7 +221,7 @@ test('新周明细回读后自动发布，沿用远端单行记录和原汇总�
   assert.ok(readback('summary') < after.requests.indexOf(writes.at(-1)));
 });
 
-test('新周缺报、冲突、明细回读失败及远端待恢复均不写汇总，预览与历史补采不触发自动发布', { skip: !python }, async t => {
+test('新周缺报、冲突、明细回读失败及远端待恢复均不写汇总，预览与历史补采不触发自动发布', async t => {
   const { reports, request, root, getFeishu, setFeishu, originals, makeOriginal } = await readyPublication(t);
   await reports.publishSummary(request);
   await reports.configureRoster({ base, ids: [account, failedAccount] });
@@ -235,7 +256,7 @@ test('新周缺报、冲突、明细回读失败及远端待恢复均不写汇�
   assert.equal((await getFeishu()).rows.summary.rec1.支付GMV, 56);
 });
 
-test('调整名单及确认零家后须重新同步，远端上期可自动接续，恢复时核对原记录 ID', { skip: !python }, async t => {
+test('调整名单及确认零家后须重新同步，远端上期可自动接续，恢复时核对原记录 ID', async t => {
   const { reports, restart, request, root, getFeishu, setFeishu, originals, makeOriginal } = await readyPublication(t);
   const state = await getFeishu();
   const prior = { 发布ID: 'other', 统计区间: '2026-11-27至2026-12-03', 发布状态: '已发布' };
@@ -272,7 +293,7 @@ test('调整名单及确认零家后须重新同步，远端上期可自动接�
   assert.ok(publicationWrites(after).every(item => item.command !== 'record-batch-create'));
 });
 
-test('同周重跑相同内容跳过，全部差异须按原预览及当前发布记录确认', { skip: !python }, async t => {
+test('同周重跑相同内容跳过，全部差异须按原预览及当前发布记录确认', async t => {
   const { reports, request, root, originals, makeOriginal, getFeishu, setFeishu } = await readyPublication(t);
   const first = await reports.publishSummary(request);
   await setFeishu({ ...await getFeishu(), requests: [] });
@@ -302,7 +323,7 @@ test('同周重跑相同内容跳过，全部差异须按原预览及当前发�
   await setFeishu({ ...state, requests: [] });
   await assert.rejects(confirm(), /重新预览/);
   assert.ok((await getFeishu()).requests.every(item => item.command.endsWith('-list')));
-  delete state.fields.summary.find(field => field.name === '支付GMV').id;
+  state.fields.summary.find(field => field.name === '支付GMV').id = 'summary:支付GMV';
   state.rows.publications.rec1.发布ID = 'other';
   await setFeishu({ ...state, requests: [] });
   await assert.rejects(confirm(), /重新预览/);
@@ -321,7 +342,7 @@ test('同周重跑相同内容跳过，全部差异须按原预览及当前发�
   assert.equal(Object.keys(after.rows.summary).length, 7);
 });
 
-test('汇总回读不一致冻结整期，重启跨周后按锁定范围恢复', { skip: !python }, async t => {
+test('汇总回读不一致冻结整期，重启跨周后按锁定范围恢复', async t => {
   const { reports, restart, request, getFeishu, setFeishu, originals } = await readyPublication(t);
   await setFeishu({ ...await getFeishu(), ignoreGmv: true });
   await assert.rejects(reports.publishSummary(request), /回读不一致/);
@@ -335,6 +356,7 @@ test('汇总回读不一致冻结整期，重启跨周后按锁定范围恢复',
   await assert.rejects(next.publishSummary(request), /先恢复/);
   state.ignoreGmv = false;
   state.rows.master.other = { 门店名字: '下周门店' };
+  state.fields.summary.find(field => field.name === '人工').id = 'manual-replacement';
   state.rows.summary.rec1.人工 = '中途维护';
   state.requests = [];
   await setFeishu(state);
@@ -354,7 +376,70 @@ test('汇总回读不一致冻结整期，重启跨周后按锁定范围恢复',
     .map(item => item.body), [{ update_records: { rec1: { 支付GMV: 0 } } }]);
 });
 
-test('跨周恢复先回读锁定结果，再自动发布同 Base 已完成明细核验的新周', { skip: !python }, async t => {
+test('恢复发布时发现汇总字段或目标表变化，保留待恢复且不写汇总', async t => {
+  const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
+  const initial = await getFeishu();
+  initial.fields.summary = initial.fields.summary.filter(field => field.name !== '统计区间');
+  await setFeishu({ ...initial, ignoreGmv: true });
+  const { confirmation } = await reports.previewSummary(request);
+  await assert.rejects(reports.publishSummary({ ...request, confirmation }), /回读不一致/);
+  const client = restart();
+  const { publicationId } = await client.publicationStatus({ base });
+  const pending = await getFeishu();
+  const changes = [
+    ['重设指标类型', /汇总字段.*支付GMV/, state => {
+      state.fields.summary.find(field => field.name === '支付GMV').type = 'text';
+    }],
+    ['同名重建指标', /汇总字段.*支付GMV/, state => {
+      state.fields.summary.find(field => field.name === '支付GMV').id = 'replacement';
+    }],
+    ['删除新增的统计区间', /汇总字段.*统计区间/, state => {
+      state.fields.summary = state.fields.summary.filter(field => field.name !== '统计区间');
+    }],
+    ['同名重建新增的门店数据状态', /汇总字段.*门店数据状态/, state => {
+      state.fields.summary.find(field => field.name === '门店数据状态').id = 'replacement';
+    }],
+    ['更换运营引用的主表', /门店主表或汇总表已改变/, state => {
+      state.blocks.push({ id: 'master2', name: '新门店主表', type: 'table' });
+      state.fields.existing.find(field => field.name === '运营').from = 'master2';
+    }],
+    ['同名更换汇总表', /门店主表或汇总表已改变/, state => {
+      state.blocks.find(block => block.id === 'summary').id = 'summary2';
+    }],
+  ];
+  for (const [label, error, change] of changes) {
+    await t.test(label, async () => {
+      const state = structuredClone(pending);
+      change(state);
+      await setFeishu({ ...state, ignoreGmv: false, requests: [] });
+
+      await assert.rejects(client.resumeSummary({ base, publicationId }), error);
+      const after = await getFeishu();
+      assert.equal((await client.publicationStatus({ base })).status, '待恢复');
+      assert.equal(after.rows.publications.rec1.发布状态, '待恢复');
+      assert.equal(after.rows.summary.rec1.支付GMV, 99);
+      assert.deepEqual(after.requests.filter(item => ['summary', 'summary2'].includes(item.table)
+        && !item.command.endsWith('-list')), []);
+    });
+  }
+  await setFeishu({ ...pending, ignoreGmv: false, requests: [] });
+  assert.equal((await client.resumeSummary({ base, publicationId })).status, '已发布');
+  assert.equal((await getFeishu()).rows.summary.rec1.支付GMV, 0);
+});
+
+test('汇总行写入后替换字段 ID，最终回读拒绝标记已发布', async t => {
+  const { reports, request, getFeishu, setFeishu } = await readyPublication(t);
+  await setFeishu({ ...await getFeishu(), replaceSummaryFieldOnUpdate: '支付GMV' });
+
+  await assert.rejects(reports.publishSummary(request), /汇总字段.*支付GMV/);
+  const after = await getFeishu();
+  assert.equal((await reports.publicationStatus({ base })).status, '待恢复');
+  assert.equal(after.rows.publications.rec1.发布状态, '待恢复');
+  assert.equal(after.rows.summary.rec1.支付GMV, 0);
+  assert.ok(!after.requests.some(item => item.body?.update_records?.rec1?.发布状态 === '已发布'));
+});
+
+test('跨周恢复先回读锁定结果，再自动发布同 Base 已完成明细核验的新周', async t => {
   const { reports, restart, request, root, originals, makeOriginal, getFeishu, setFeishu } = await readyPublication(t);
   await setFeishu({ ...await getFeishu(), ignoreGmv: true });
   await assert.rejects(reports.publishSummary(request), /回读不一致/);
@@ -379,7 +464,7 @@ test('跨周恢复先回读锁定结果，再自动发布同 Base 已完成明�
   assert.equal(state.rows.summary.rec2.支付GMV, null);
 });
 
-test('汇总新增丢回执且暂时不可见时拒绝重发，读到原行后可恢复', { skip: !python }, async t => {
+test('汇总新增丢回执且暂时不可见时拒绝重发，读到原行后可恢复', async t => {
   const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
   await setFeishu({ ...await getFeishu(), loseTableAck: 'summary', hideSummary: true });
   await assert.rejects(reports.publishSummary(request), /回执/);
@@ -395,7 +480,7 @@ test('汇总新增丢回执且暂时不可见时拒绝重发，读到原行后�
   assert.equal(Object.keys((await getFeishu()).rows.summary).length, 2);
 });
 
-test('建表、登记和汇总新增未落地时逐次确认缺失，复读后只补仍缺的行', { skip: !python }, async t => {
+test('建表、登记和汇总新增未落地时逐次确认缺失，复读后只补仍缺的行', async t => {
   const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
   const initial = await getFeishu();
   initial.rows.master.second = { 门店名字: '新增门店二' };
@@ -429,7 +514,7 @@ test('建表、登记和汇总新增未落地时逐次确认缺失，复读后�
     .flatMap(item => item.body.create_records.map(row => row.门店名称)), ['新增门店二']);
 });
 
-test('发布记录新增回执丢失时远端标记待恢复，已落地记录直接复用', { skip: !python }, async t => {
+test('发布记录新增回执丢失时远端标记待恢复，已落地记录直接复用', async t => {
   const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
   await setFeishu({ ...await getFeishu(), loseTableAck: 'publications', requests: [] });
   await assert.rejects(reports.publishSummary(request), /回执/);
@@ -442,7 +527,7 @@ test('发布记录新增回执丢失时远端标记待恢复，已落地记录�
     item.table === 'publications' && item.command === 'record-batch-create').length, 1);
 });
 
-test('确认绑定指标旧值、门店范围和应报原件，跨周失效', { skip: !python }, async t => {
+test('确认绑定指标旧值、门店范围和应报原件，跨周失效', async t => {
   const { reports, request, root, getFeishu, setFeishu } = await readyPublication(t);
   const state = await getFeishu();
   state.requests = [];
@@ -470,7 +555,7 @@ test('确认绑定指标旧值、门店范围和应报原件，跨周失效', { 
   assert.ok(!after.blocks.some(item => item.name === '周数据发布记录'));
 });
 
-test('其他客户端已开始发布时，桌面预览显示在途期次且旧确认不可用', { skip: !python }, async t => {
+test('其他客户端已开始发布时，桌面预览显示在途期次且旧确认不可用', async t => {
   const { reports, request, getFeishu, setFeishu } = await readyPublication(t);
   const state = await getFeishu();
   const remote = { 发布ID: 'other', 统计区间: '2026-11-27至2026-12-03', 发布状态: '更新中' };
@@ -487,7 +572,7 @@ test('其他客户端已开始发布时，桌面预览显示在途期次且旧�
   assert.ok((await getFeishu()).requests.every(item => item.command.endsWith('-list')));
 });
 
-test('桌面汇总预览显示主表范围、清空与新值，并保留人工字段和真实零值', { skip: !python }, async t => {
+test('桌面汇总预览显示主表范围、清空与新值，并保留人工字段和真实零值', async t => {
   const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   originals.set(account, makeOriginal('preview.xlsx', ['商家ID', '商家名称', ...rawMetrics], [
@@ -531,7 +616,7 @@ test('桌面汇总预览显示主表范围、清空与新值，并保留人工�
   assert.ok(after.requests.slice(before.requests.length).every(({ command }) => command.endsWith('-list')));
 });
 
-test('桌面预览可按可信ID区分同名门店，缺ID或身份矛盾时整期停发', { skip: !python }, async t => {
+test('桌面预览可按可信ID区分同名门店，缺ID或身份矛盾时整期停发', async t => {
   const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   originals.set(account, makeOriginal('identity.xlsx', ['商家ID', '商家名称', ...rawMetrics], [
@@ -586,7 +671,7 @@ test('桌面预览可按可信ID区分同名门店，缺ID或身份矛盾时整�
   assert.ok(after.requests.filter(({ table }) => table === 'summary').every(({ command }) => command.endsWith('-list')));
 });
 
-test('桌面预览要求当期明细回读，零匹配停发，百家中匹配一家即可预览', { skip: !python }, async t => {
+test('桌面预览要求当期明细回读，零匹配停发，百家中匹配一家即可预览', async t => {
   const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   originals.set(account, makeOriginal('sparse.xlsx', ['商家ID', '商家名称', ...rawMetrics], [[merchant, '测试门店', null, 0]]));
@@ -631,7 +716,7 @@ test('桌面预览要求当期明细回读，零匹配停发，百家中匹配�
   assert.ok(after.requests.filter(({ table }) => table === 'summary').every(({ command }) => command.endsWith('-list')));
 });
 
-test('桌面汇总预览按已核验的人工选源重算原件，忽略明细人工编辑', { skip: !python }, async t => {
+test('桌面汇总预览按已核验的人工选源重算原件，忽略明细人工编辑', async t => {
   const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -659,7 +744,7 @@ test('桌面汇总预览按已核验的人工选源重算原件，忽略明细�
   assert.ok(after.requests.slice(before.requests.length).every(({ command }) => command.endsWith('-list')));
 });
 
-test('应报名单每个 Base 独立，已结束统计周首次采集后冻结，例行调整下周生效', { skip: !python }, async t => {
+test('应报名单每个 Base 独立，已结束统计周首次采集后冻结，例行调整下周生效', async t => {
   const { reports, root, getFeishu } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T03:00:00Z') });
   await reports.configureRoster({ base, ids: [account, failedAccount, unavailableAccount] });
@@ -689,7 +774,7 @@ test('应报名单每个 Base 独立，已结束统计周首次采集后冻结�
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('本周名单须确认并校验版本，名单外原件转为应报时按新名单核验', { skip: !python }, async t => {
+test('本周名单须确认并校验版本，名单外原件转为应报时按新名单核验', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   originals.set(account, makeOriginal('complete.xlsx', ['商家ID', '商家名称', ...rawMetrics],
@@ -713,7 +798,7 @@ test('本周名单须确认并校验版本，名单外原件转为应报时按�
   assert.deepEqual((await getFeishu()).requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('双零须确认对应合格原件，重采或替换文件后旧确认失效', { skip: !python }, async t => {
+test('双零须确认对应合格原件，重采或替换文件后旧确认失效', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -740,7 +825,7 @@ test('双零须确认对应合格原件，重采或替换文件后旧确认失�
   assert.deepEqual((await getFeishu()).requests, []);
 });
 
-test('原件行数或指标不合格时其余账号明细仍可写入并回读', { skip: !python }, async t => {
+test('原件行数或指标不合格时其余账号明细仍可写入并回读', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -760,7 +845,7 @@ test('原件行数或指标不合格时其余账号明细仍可写入并回读',
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('桌面恢复历史批次可更新明细，原最新汇总保持已发布值', { skip: !python }, async t => {
+test('桌面恢复历史批次可更新明细，原最新汇总保持已发布值', async t => {
   const { reports, getFeishu, setFeishu, useTemplate } = await fixture(t);
   await setFeishu(useTemplate());
   const batch = await reports.resume({ id });
@@ -773,7 +858,7 @@ test('桌面恢复历史批次可更新明细，原最新汇总保持已发布�
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('桌面恢复以当下的北京时间周五零点切换发布窗口，包含跨年统计周', { skip: !python }, async t => {
+test('桌面恢复以当下的北京时间周五零点切换发布窗口，包含跨年统计周', async t => {
   const { reports } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-10T15:59:59.999Z') });
   assert.deepEqual((await reports.resume({ id })).publicationWindow,
@@ -786,7 +871,7 @@ test('桌面恢复以当下的北京时间周五零点切换发布窗口，包�
     { start: '2030-12-27', end: '2031-01-02', eligible: false });
 });
 
-test('已有周表回执成功但回读指标不一致时显示待恢复，下一次可补齐', { skip: !python }, async t => {
+test('已有周表回执成功但回读指标不一致时显示待恢复，下一次可补齐', async t => {
   const { reports, getFeishu, setFeishu } = await fixture(t);
   const stale = await getFeishu();
   stale.ignoreGmv = true;
@@ -811,7 +896,7 @@ test('已有周表回执成功但回读指标不一致时显示待恢复，下�
   assert.deepEqual(updated.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('新周表回执成功但查不到新增行时保留恢复检查点，避免重复新增', { skip: !python }, async t => {
+test('新周表回执成功但查不到新增行时保留恢复检查点，避免重复新增', async t => {
   const { reports, getFeishu, setFeishu, useTemplate } = await fixture(t);
   await setFeishu({ ...useTemplate(), hideCreated: true });
   const batch = await reports.resume({ id });
@@ -833,7 +918,7 @@ test('新周表回执成功但查不到新增行时保留恢复检查点，避�
   assert.equal(recoveredFeishu.requests.filter(({ command }) => command === 'table-copy').length, 1);
 });
 
-test('新运行可为自选区间同步合格原件，另一个账号失败时仍保留明细', { skip: !python }, async t => {
+test('新运行可为自选区间同步合格原件，另一个账号失败时仍保留明细', async t => {
   const { reports, root, getFeishu, setFeishu, useTemplate } = await fixture(t);
   await setFeishu(useTemplate());
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
@@ -848,7 +933,7 @@ test('新运行可为自选区间同步合格原件，另一个账号失败时�
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('新增提交后回执丢失，恢复时从实际周表确认已新增的商家', { skip: !python }, async t => {
+test('新增提交后回执丢失，恢复时从实际周表确认已新增的商家', async t => {
   const { reports, getFeishu, setFeishu, useTemplate } = await fixture(t);
   await setFeishu({ ...useTemplate(), loseCreateAck: true });
   const batch = await reports.resume({ id });
@@ -864,7 +949,7 @@ test('新增提交后回执丢失，恢复时从实际周表确认已新增的�
   assert.equal(feishu.rows['new-week'].rec1.支付GMV, 0);
 });
 
-test('只补采第三个应报账号，收齐后回读跨批明细并保护人工数据', { skip: !python }, async t => {
+test('只补采第三个应报账号，收齐后回读跨批明细并保护人工数据', async t => {
   const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -909,7 +994,7 @@ test('只补采第三个应报账号，收齐后回读跨批明细并保护人�
     ({ command, table }) => command === 'record-list' && table === 'existing'));
 });
 
-test('恢复旧批仍选择同日较新原件，原件损坏时回退较早合格原件', { skip: !python }, async t => {
+test('恢复旧批仍选择同日较新原件，原件损坏时回退较早合格原件', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00.010Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -938,7 +1023,7 @@ test('恢复旧批仍选择同日较新原件，原件损坏时回退较早合�
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('仅接纳同 Base 同区间原件，名单修订只接纳当时显式复核通过的旧原件', { skip: !python }, async t => {
+test('仅接纳同 Base 同区间原件，名单修订只接纳当时显式复核通过的旧原件', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -971,7 +1056,7 @@ test('仅接纳同 Base 同区间原件，名单修订只接纳当时显式复�
   assert.deepEqual((await getFeishu()).requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('跨批应报来源相同则去重，冲突选源后同步并回读应报明细', { skip: !python }, async t => {
+test('跨批应报来源相同则去重，冲突选源后同步并回读应报明细', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -1007,7 +1092,7 @@ test('跨批应报来源相同则去重，冲突选源后同步并回读应报�
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('恢复时拒绝过期选源，保留无关商家的确认，并重新核验新加入商家的来源', { skip: !python }, async t => {
+test('恢复时拒绝过期选源，保留无关商家的确认，并重新核验新加入商家的来源', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
@@ -1058,7 +1143,7 @@ test('恢复时拒绝过期选源，保留无关商家的确认，并重新核�
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('应报选源只在同 Base、统计周及名单版本生效，本批明细选源可独立恢复', { skip: !python }, async t => {
+test('应报选源只在同 Base、统计周及名单版本生效，本批明细选源可独立恢复', async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];

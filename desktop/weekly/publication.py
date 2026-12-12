@@ -5,7 +5,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from feishu import same_cell
-from summary import MANAGED, PERIOD, STATUS, STORE_ID, SUMMARY_NAME, field_schema, preview_summary
+from summary import MANAGED, PERIOD, STATUS, STORE_ID, SUMMARY_NAME, field_schema, preview_summary, summary_targets
 
 
 LOG = "周数据发布记录"
@@ -107,7 +107,26 @@ def remaining(base, state):
     return list(additions.values()), updates
 
 
+def field_identity(field):
+    return field.get("id"), field.get("type")
+
+
+def summary_preflight(base, state, *, allow_missing=False):
+    scope = state["scope"]
+    if summary_targets(base, scope["detailTable"]) != (scope["masterTable"], scope["summaryTable"]):
+        raise ValueError("门店主表或汇总表已改变，请核对飞书")
+    schema = field_schema(base, scope["summaryTable"])
+    for name in MANAGED:
+        expected = state["managedSchema"][name]
+        actual = schema.get(name)
+        if expected is None and actual is None and allow_missing and name in (PERIOD, STATUS):
+            continue
+        if not expected or not actual or not expected.get("id") or field_identity(actual) != field_identity(expected):
+            raise ValueError(f"汇总字段「{name}」的 ID 或类型已改变，请核对飞书")
+
+
 def verify_summary(base, state):
+    summary_preflight(base, state)
     missing, updates = remaining(base, state)
     unsent = len(state["patch"]["creates"]) - state.get("submitted", 0)
     if missing or updates or unsent:
@@ -116,13 +135,22 @@ def verify_summary(base, state):
 
 def write_summary(base, state, checkpoint):
     table = state["scope"]["summaryTable"]
-    schema = field_schema(base, table)
-    for field in (PERIOD, STATUS):
-        if field not in schema:
-            pending = state.get("creatingField") == field
-            state["creatingField"] = field
-            checkpoint(f"汇总字段「{field}」", [field] if pending else [])
-            base.call("field-create", "--table-id", table, body={"name": field, "type": "text"})
+    schema = state["managedSchema"]
+    summary_preflight(base, state, allow_missing=True)
+    for name in (PERIOD, STATUS):
+        if schema[name] is not None:
+            continue
+        pending = state.get("creatingField") == name
+        state["creatingField"] = name
+        checkpoint(f"汇总字段「{name}」", [name] if pending else [])
+        base.call("field-create", "--table-id", table, body={"name": name, "type": "text"})
+        field = field_schema(base, table).get(name)
+        if not field or not field.get("id") or field.get("type") != "text":
+            raise ValueError(f"汇总字段「{name}」创建回执不确定，请核对飞书")
+        schema[name] = field
+        state.pop("creatingField")
+        checkpoint()
+        summary_preflight(base, state, allow_missing=True)
     missing, changes = remaining(base, state)
     creates = state["patch"]["creates"]
     if missing:

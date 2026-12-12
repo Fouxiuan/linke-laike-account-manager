@@ -50,6 +50,20 @@ def field_schema(base, table):
     return {field["name"]: field for field in base.call("field-list", "--table-id", table)["fields"]}
 
 
+def summary_targets(base, detail_table):
+    tables = [block for block in base.call("base-block-list")["blocks"] if block["type"] == "table"]
+    summaries = [block["id"] for block in tables if block["name"] == "周数据最新汇总"]
+    if len(summaries) != 1:
+        raise ValueError("无法唯一定位「周数据最新汇总」")
+    summary_table = summaries[0]
+    operator = field_schema(base, detail_table).get("运营", {})
+    master_table = operator.get("from")
+    if (operator.get("type") != "lookup" or master_table in (summary_table, detail_table)
+            or master_table not in {block["id"] for block in tables}):
+        raise ValueError("无法从已核验明细的运营引用定位门店主表")
+    return master_table, summary_table
+
+
 def preview_summary(base, job):
     """Return a read-only plan for the supplied completion evidence.
 
@@ -58,16 +72,8 @@ def preview_summary(base, job):
     A new expected row has no Feishu record ID until creation. A blocked plan
     has no patch or expected rows.
     """
-    blocks = base.call("base-block-list")["blocks"]
-    tables = [block for block in blocks if block["type"] == "table" and block["name"] == "周数据最新汇总"]
-    if len(tables) != 1:
-        raise ValueError("无法唯一定位「周数据最新汇总」")
-    summary_table = tables[0]["id"]
     detail_table = job["detailTable"]
-    operator = field_schema(base, detail_table).get("运营", {})
-    master_table = operator.get("from")
-    if operator.get("type") != "lookup" or not master_table or master_table in (summary_table, detail_table):
-        raise ValueError("无法从已核验明细的运营引用定位门店主表")
+    master_table, summary_table = summary_targets(base, detail_table)
     master_schema = field_schema(base, master_table)
     schema = field_schema(base, summary_table)
     if set((SUMMARY_NAME, STORE_ID, *METRICS)) - schema.keys():
