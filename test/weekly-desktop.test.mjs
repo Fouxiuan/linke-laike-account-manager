@@ -268,6 +268,34 @@ test('桌面预览要求当期明细回读，零匹配停发，百家中匹配�
   assert.ok(after.requests.filter(({ table }) => table === 'summary').every(({ command }) => command.endsWith('-list')));
 });
 
+test('桌面汇总预览按已核验的人工选源重算原件，忽略明细人工编辑', { skip: !python }, async t => {
+  const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  originals.set(account, makeOriginal('preview-choice-a.xlsx', headers, [[merchant, '测试门店', 50, 10]]));
+  originals.set(failedAccount, makeOriginal('preview-choice-b.xlsx', headers, [[merchant, '测试门店', 60, 20]]));
+  const ids = [account, failedAccount];
+  await reports.configureRoster({ base, ids });
+  const batch = await reports.run({ base, start, end, ids }, root);
+  const request = { id: batch.id };
+  await assert.rejects(reports.previewSummary(request), /回读核验/);
+  const confirmed = await reports.resume({ ...request, choices: { [merchant]: failedAccount },
+    choiceEvidence: { [merchant]: batch.result.conflicts[0].evidence } });
+  assert.equal(confirmed.completion.detailSync.status, 'verified');
+  const before = await getFeishu();
+  assert.equal(before.rows.existing.rec1.支付GMV, 20);
+  before.rows.existing.rec1.支付GMV = 999;
+  await setFeishu(before);
+
+  const preview = await reports.previewSummary(request);
+  assert.deepEqual(preview.blockers, []);
+  assert.equal(preview.patch.updates.rec1.支付GMV, 20);
+  assert.equal(preview.expectedRows[0].fields.门店经营分, '60');
+  const after = await getFeishu();
+  assert.deepEqual(after.rows, before.rows);
+  assert.ok(after.requests.slice(before.requests.length).every(({ command }) => command.endsWith('-list')));
+});
+
 test('应报名单每个 Base 独立，已结束统计周首次采集后冻结，例行调整下周生效', { skip: !python }, async t => {
   const { reports, root, getFeishu } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T03:00:00Z') });
