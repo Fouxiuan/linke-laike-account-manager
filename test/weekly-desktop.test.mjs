@@ -17,6 +17,7 @@ const failedAccount = '00000000-0000-4000-8000-000000000003';
 const unavailableAccount = '00000000-0000-4000-8000-000000000004';
 const invalidAccount = '00000000-0000-4000-8000-000000000005';
 const temporaryAccount = '00000000-0000-4000-8000-000000000006';
+const otherTemporaryAccount = '00000000-0000-4000-8000-000000000007';
 const otherBase = 'SyntheticWeeklyBase67890';
 const start = '2026-12-04';
 const end = '2026-12-10';
@@ -90,6 +91,7 @@ book.save(sys.argv[1])
       { id: unavailableAccount, displayName: '掉线测试账号', platform: 'linke', status: 'needs-login' },
       { id: invalidAccount, displayName: '原件损坏测试账号', platform: 'linke', status: 'ready' },
       { id: temporaryAccount, displayName: '临时测试账号', platform: 'linke', status: 'ready' },
+      { id: otherTemporaryAccount, displayName: '另一临时测试账号', platform: 'linke', status: 'ready' },
     ],
   };
   const reports = new WeeklyReports(accounts, null, storage, join(root, 'checkpoints'), {
@@ -578,31 +580,138 @@ test('仅接纳同 Base 同区间原件，名单修订只接纳当时显式复�
   assert.deepEqual((await getFeishu()).requests.filter(({ table }) => table === 'summary'), []);
 });
 
-test('应报来源冲突时同步无争议明细，并保留本批原有明细选源入口', { skip: !python }, async t => {
+test('跨批应报来源相同则去重，冲突选源后同步并回读应报明细', { skip: !python }, async t => {
   const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const headers = ['商家ID', '商家名称', ...rawMetrics];
-  originals.set(account, makeOriginal('conflict-first.xlsx', headers, [[merchant, '测试门店', 1, 10]]));
+  originals.set(account, makeOriginal('conflict-first.xlsx', headers,
+    [[merchant, '测试门店', 1, 10], ['333', '相同门店', 3, 40]]));
   originals.set(failedAccount, makeOriginal('conflict-second.xlsx', headers,
-    [[merchant, '测试门店', 1, 20], ['222', '第二家', 2, 30]]));
+    [[merchant, '测试门店', 1, 20], ['222', '第二家', 2, 30], ['333', '相同门店', 3, 40]]));
   const ids = [account, failedAccount];
   await reports.configureRoster({ base, ids });
-  await reports.run({ base, start, end, ids: [account] }, root);
+  const first = await reports.run({ base, start, end, ids: [account] }, root);
   t.mock.timers.tick(10);
   const supplement = await reports.run({ base, start, end, ids: [failedAccount] }, root);
   assert.equal(supplement.completion.detailSync.status, 'blocked-conflicts');
-  assert.equal(supplement.result.detailSync.verifiedRows, 1);
+  assert.equal(supplement.result.detailSync.verifiedRows, 2);
+  assert.deepEqual(supplement.result.conflicts.map(({ merchant, sources }) => ({ merchant, sources })), [{
+    merchant, sources: { [account]: { 支付GMV: 10 }, [failedAccount]: { 支付GMV: 20 } },
+  }]);
   let feishu = await getFeishu();
   assert.equal(feishu.rows.existing.rec1.支付GMV, 10);
   assert.ok(Object.values(feishu.rows.existing).some(row => row.商家ID === '222' && row.支付GMV === 30));
 
-  t.mock.timers.tick(10);
-  const sameBatch = await reports.run({ base, start, end, ids }, root);
-  assert.deepEqual(sameBatch.result.conflicts.map(({ merchant }) => merchant), ['1234567890123456789']);
-  const chosen = await reports.resume({ id: sameBatch.id, choices: { [merchant]: failedAccount } });
-  assert.equal(chosen.result.detailSync.status, 'verified');
-  assert.equal(chosen.completion.detailSync.status, 'blocked-conflicts');
+  const chosen = await reports.resume({ id: supplement.id, choices: { [merchant]: failedAccount } });
+  assert.deepEqual(chosen.result.conflicts, []);
+  assert.deepEqual(chosen.completion.choices, { [merchant]: failedAccount });
+  assert.deepEqual(chosen.completion.detailSync, { status: 'verified', table: 'existing', verifiedRows: 3 });
+  assert.deepEqual((await reports.latest(first.id)).completion.choices, { [merchant]: failedAccount });
   feishu = await getFeishu();
   assert.equal(feishu.rows.existing.rec1.支付GMV, 20);
+  assert.equal(Object.values(feishu.rows.existing).filter(row => row.商家ID === '333').length, 1);
+  const update = feishu.requests.findLastIndex(({ command }) => command === 'record-batch-update');
+  assert.ok(update >= 0 && feishu.requests.slice(update + 1).some(
+    ({ command, table }) => command === 'record-list' && table === 'existing'));
+  assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
+});
+
+test('恢复时拒绝过期选源，保留无关商家的确认，并重新核验新加入商家的来源', { skip: !python }, async t => {
+  const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  const other = '222';
+  const third = '333';
+  originals.set(account, makeOriginal('scope-a.xlsx', headers,
+    [[merchant, '测试门店', 1, 10], [other, '第二家', 2, 15], [third, '第三家', 3, 30]]));
+  originals.set(failedAccount, makeOriginal('scope-b.xlsx', headers, [[merchant, '测试门店', 1, 20]]));
+  originals.set(invalidAccount, makeOriginal('scope-c.xlsx', headers, [[other, '第二家', 2, 25]]));
+  const ids = [account, failedAccount, invalidAccount];
+  await reports.configureRoster({ base, ids });
+  const batch = await reports.run({ base, start, end, ids }, root);
+  const selection = { [merchant]: failedAccount, [other]: invalidAccount };
+  const confirmed = await reports.resume({ id: batch.id, choices: selection });
+  assert.deepEqual(confirmed.completion.choices, selection);
+  const stale = batch.result.conflicts.find(row => row.merchant === merchant).evidence;
+
+  t.mock.timers.tick(10);
+  originals.set(failedAccount, makeOriginal('scope-b-replacement.xlsx', headers,
+    [[merchant, '测试门店', 1, 21], [third, '第三家', 3, 31]]));
+  const replacement = await reports.run({ base, start, end, ids: [failedAccount] }, root);
+  assert.deepEqual(replacement.completion.choices, { [other]: invalidAccount });
+  const thirdConflict = replacement.result.conflicts.find(row => row.merchant === third);
+  const recovered = await reports.resume({ id: batch.id,
+    choices: { [merchant]: account, [third]: failedAccount },
+    choiceEvidence: { [merchant]: stale, [third]: thirdConflict.evidence },
+  });
+  assert.match(recovered.result.choiceError, new RegExp(merchant));
+  assert.deepEqual(recovered.result.conflicts.map(row => row.merchant), [merchant]);
+  assert.deepEqual(recovered.completion.choices, { [other]: invalidAccount, [third]: failedAccount });
+  assert.equal(recovered.completion.detailSync.status, 'blocked-conflicts');
+  let feishu = await getFeishu();
+  assert.equal(feishu.rows.existing.rec1.支付GMV, 20);
+  assert.ok(Object.values(feishu.rows.existing).some(row => row.商家ID === third && row.支付GMV === 31));
+
+  t.mock.timers.tick(10);
+  originals.set(failedAccount, makeOriginal('scope-b-joins.xlsx', headers,
+    [[merchant, '测试门店', 1, 21], [other, '第二家', 2, 25], [third, '第三家', 3, 31]]));
+  const joined = await reports.run({ base, start, end, ids: [failedAccount] }, root);
+  assert.deepEqual(joined.completion.choices, {});
+  const otherConflict = joined.result.conflicts.find(row => row.merchant === other);
+  assert.deepEqual(Object.keys(otherConflict.sources), [account, failedAccount, invalidAccount]);
+  assert.deepEqual(Object.values(otherConflict.sources).map(fields => fields.支付GMV), [15, 25, 25]);
+  const reselected = await reports.resume({ id: joined.id, choices: { ...selection, [third]: failedAccount } });
+  assert.equal(reselected.completion.detailSync.status, 'verified');
+  feishu = await getFeishu();
+  assert.equal(feishu.rows.existing.rec1.支付GMV, 21);
+  assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
+});
+
+test('应报选源只在同 Base、统计周及名单版本生效，本批明细选源可独立恢复', { skip: !python }, async t => {
+  const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  const local = '444';
+  const ids = [account, failedAccount];
+  originals.set(account, makeOriginal('required-a.xlsx', headers, [[merchant, '测试门店', 1, 10]]));
+  originals.set(failedAccount, makeOriginal('required-b.xlsx', headers, [[merchant, '测试门店', 1, 20]]));
+  originals.set(invalidAccount, makeOriginal('detail-a.xlsx', headers, [[local, '临时门店', 1, 40]]));
+  const chosenDetail = makeOriginal('detail-b.xlsx', headers, [[local, '临时门店', 1, 50]]);
+  originals.set(temporaryAccount, chosenDetail);
+  originals.set(otherTemporaryAccount, makeOriginal('detail-c.xlsx', headers,
+    [[local, '临时门店', 1, 60], ['555', '无争议门店', 1, 70]]));
+  await reports.configureRoster({ base, ids });
+  const batch = await reports.run({ base, start, end, ids: [...ids, invalidAccount, temporaryAccount, otherTemporaryAccount] }, root);
+  const both = await reports.resume({ id: batch.id, choices: { [merchant]: failedAccount, [local]: temporaryAccount } });
+  assert.deepEqual(both.completion.choices, { [merchant]: failedAccount });
+  assert.deepEqual(both.result.conflicts, []);
+  assert.equal(both.completion.detailSync.verifiedRows, 1);
+  const before = batch.result.conflicts.find(row => row.merchant === merchant);
+
+  await reports.reviseRoster({ base, start, end, ids: [...ids, unavailableAccount], version: batch.roster.version, confirmed: true });
+  const current = await reports.latest(batch.id);
+  assert.deepEqual(current.completion.choices, {});
+  assert.deepEqual(current.result.conflicts.map(({ merchant }) => merchant), [merchant]);
+  assert.notEqual(current.result.conflicts[0].evidence, before.evidence);
+  const restored = await reports.resume({ id: batch.id });
+  assert.deepEqual(restored.result.conflicts.map(({ merchant }) => merchant), [merchant]);
+  assert.equal(restored.result.detailSync.verifiedRows, 2);
+  let feishu = await getFeishu();
+  assert.ok(Object.values(feishu.rows.existing).some(row => row.商家ID === local && row.支付GMV === 50));
+
+  await writeFile(chosenDetail.file, 'local original changed');
+  const localChanged = await reports.resume({ id: batch.id });
+  assert.deepEqual(localChanged.result.conflicts.map(({ merchant }) => merchant), [merchant, local]);
+  assert.equal(localChanged.result.detailSync.verifiedRows, 1);
+  assert.equal(localChanged.result.error, undefined);
+
+  await reports.configureRoster({ base: otherBase, ids });
+  for (const scope of [{ base: otherBase, start, end }, { base, start: '2026-11-27', end: '2026-12-03' }]) {
+    const elsewhere = await reports.run({ ...scope, ids }, root);
+    assert.deepEqual(elsewhere.completion.choices, {});
+    assert.equal(elsewhere.result.conflicts[0].merchant, merchant);
+    assert.notEqual(elsewhere.result.conflicts[0].evidence, before.evidence);
+  }
+  feishu = await getFeishu();
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });

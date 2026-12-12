@@ -167,10 +167,10 @@ def process(job):
             except ValueError as error:
                 result["summaryError"] = str(error)[:220]
         return result
-    journal_path = Path(job["journal"])
-    journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
-    if journal.get("job") != job["id"]:
-        journal.update(job=job["id"], added=0, updated=0)
+    return merge(job)
+
+
+def merge(job):
     required_exports, invalid_required, collection_days, account_days = {}, {}, {}, {}
     originals = job.get("originals", [])
     for original in originals:
@@ -185,7 +185,6 @@ def process(job):
         account_days[account] = day
         for merchant in rows:
             collection_days[merchant] = max(day, collection_days.get(merchant, day))
-    required_ready, required_conflicts = merge_exports(required_exports, {})
     required_accounts = {original["id"] for original in originals}
     exports, invalid = {}, {}
     for item in job["files"]:
@@ -198,20 +197,51 @@ def process(job):
             invalid[item["id"]] = str(error)[:220]
         except Exception:
             invalid[item["id"]] = "无法读取导出原件"
-    ready, conflicts = merge_exports(exports, job["choices"])
-    ready.update(required_ready)
-    current_accounts = {original["id"] for original in originals if original["batchId"] == job["id"]}
+    required_ready, required_conflicts = merge_exports(required_exports, {})
+    ready, local_conflicts = merge_exports(exports, {})
+    scope = [job["base"], job["start"], job["end"]]
+    for conflicts, kind, version, tokens in (
+        (required_conflicts, "required", job.get("rosterVersion"),
+         {original["id"]: original["originalToken"] for original in originals}),
+        (local_conflicts, "detail", job["id"], {item["id"]: item["hash"] for item in job["files"]}),
+    ):
+        for conflict in conflicts:
+            evidence = [*scope, kind, version, conflict["merchant"],
+                        sorted((account, tokens[account]) for account in conflict["sources"])]
+            conflict.update(scope=kind, evidence=sha256(json.dumps(evidence).encode()).hexdigest())
+    conflicts = required_conflicts + local_conflicts
+    if job["mode"] == "merge":
+        return {"conflicts": conflicts, "unique": len(ready) + len(required_ready) + len(conflicts),
+                "invalidOriginals": invalid_required}
+    if invalid_required:
+        return {"conflicts": [], "unique": 0, "added": 0, "updated": 0, "invalidOriginals": invalid_required,
+                "error": "应报原件已变更，请重新核验后恢复", "detailSync": {"status": "recoverable"},
+                "requiredDetailSync": {"status": "recoverable"}}
+
+    decision = request("choices", conflicts=conflicts)
     for conflict in required_conflicts:
-        if conflict["sources"].keys() <= current_accounts:
-            merchant = conflict["merchant"]
-            chosen = job["choices"].get(merchant)
-            if chosen in conflict["sources"]:
-                ready[merchant] = required_exports[chosen][merchant]
-                collection_days[merchant] = account_days[chosen]
-            else:
-                conflicts.append(conflict)
+        merchant = conflict["merchant"]
+        chosen = decision["choices"].get(merchant)
+        if chosen in conflict["sources"]:
+            required_ready[merchant] = required_exports[chosen][merchant]
+            collection_days[merchant] = account_days[chosen]
+    for conflict in local_conflicts:
+        merchant = conflict["merchant"]
+        chosen = decision["localChoices"].get(merchant)
+        if chosen in conflict["sources"]:
+            ready[merchant] = exports[chosen][merchant]
+    required_conflicts = [conflict for conflict in required_conflicts if conflict["merchant"] not in required_ready]
+    ready.update(required_ready)
+    conflicts = [conflict for conflict in conflicts if conflict["merchant"] not in ready]
+
+    journal_path = Path(job["journal"])
+    journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
+    if journal.get("job") != job["id"]:
+        journal.update(job=job["id"], added=0, updated=0)
     totals = {"conflicts": conflicts, "unique": len(ready) + len(conflicts), "added": 0, "updated": 0,
               "detailSync": {"status": "not-synced"}, "requiredDetailSync": {"status": "not-synced"}}
+    if decision["rejected"]:
+        totals["choiceError"] = "以下商家的来源已改变或选择无效，请重新确认：" + "、".join(decision["rejected"])
     if ready:
         try:
             totals["detailSync"] = sync(Base(job["base"]), ready, job, journal, lambda: save(journal_path, journal),
@@ -219,7 +249,7 @@ def process(job):
         except Exception as error:
             totals["detailSync"] = {"status": "recoverable"}
             totals["error"] = str(error) if isinstance(error, ValueError) else "飞书同步未完成，请核对回执后恢复"
-    if invalid_required or (required_ready and totals["detailSync"]["status"] == "recoverable"):
+    if required_ready and totals["detailSync"]["status"] == "recoverable":
         totals["requiredDetailSync"] = {"status": "recoverable"}
     elif required_conflicts:
         totals["requiredDetailSync"] = {"status": "blocked-conflicts", "conflicts": len(required_conflicts)}
@@ -227,9 +257,7 @@ def process(job):
         totals["requiredDetailSync"] = {**totals["detailSync"], "verifiedRows": len(required_ready)}
     if invalid:
         totals["invalidFiles"] = invalid
-    if invalid_required:
-        totals["invalidOriginals"] = invalid_required
-    if (invalid or invalid_required) and not (exports or required_exports):
+    if invalid and not (exports or required_exports):
         totals.update(detailSync={"status": "recoverable"}, error="无法核验导出原件")
     totals.update(added=journal.get("added", 0), updated=journal.get("updated", 0))
     return totals
