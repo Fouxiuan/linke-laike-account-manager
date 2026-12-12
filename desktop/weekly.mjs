@@ -266,6 +266,20 @@ export class WeeklyReports {
       publicationWindow: { ...window, eligible } };
   }
 
+  async previewSummary({ id }) {
+    return this.locked(async () => {
+      const job = await this.latest(assertAccountId(id));
+      if (!job?.publicationWindow.eligible) throw new WeeklyError('仅最近结束的完整统计周可预览汇总');
+      const { completion } = job;
+      if (!completion?.complete || completion.detailSync.status !== 'verified' || !completion.detailSync.table) {
+        throw new WeeklyError('请先收齐应报原件并完成明细回读核验');
+      }
+      const { base, start, end, rosterVersion, originals, detailSync } = completion;
+      return worker({ mode: 'preview-summary', base, start, end, rosterVersion, originals,
+        detailTable: detailSync.table, choices: completion.choices || {} }, null, 1_800_000);
+    });
+  }
+
   async rosterAccounts(ids, previous = []) {
     if (!Array.isArray(ids)) throw new WeeklyError('请选择应报林客账号');
     const cards = await this.accounts.list();

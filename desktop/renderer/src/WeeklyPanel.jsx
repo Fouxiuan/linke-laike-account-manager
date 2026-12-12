@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Space } from 'antd';
+import WeeklySummaryPreview from './WeeklySummaryPreview.jsx';
 
 const api = window.accounts;
 const rosterStatus = {
@@ -126,6 +127,10 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
         <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
           {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
+        {job.publicationWindow.eligible && completion?.complete && completion.detailSync.status === 'verified' &&
+          <WeeklySummaryPreview key={JSON.stringify([job.id, completion.rosterVersion,
+            completion.originals.map(original => original.originalToken), completion.choices])}
+            id={job.id} disabled={rosterBusy} />}
         {completion && <fieldset><legend>本期跨批应报核验</legend>
           <p>已收齐 {completion.originals.length} / {job.roster.accounts.length} 个应报账号
             {completion.complete && ` · ${weekDetailStatus[completion.detailSync.status]}`}</p>

@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('accounts', {
   lastReport: () => ipcRenderer.invoke('weekly:latest'),
   reportHistory: () => ipcRenderer.invoke('weekly:history'),
   reportBatch: invoke('weekly:batch'),
+  previewReportSummary: invoke('weekly:preview-summary'),
   report: invoke('weekly:run'),
   takeOver: () => ipcRenderer.invoke('weekly:take-over'),
   resumeReport: invoke('weekly:resume'),

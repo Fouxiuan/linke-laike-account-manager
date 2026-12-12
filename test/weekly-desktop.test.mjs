@@ -122,6 +122,150 @@ book.save(sys.argv[1])
   return { reports, getFeishu, setFeishu, useTemplate, root, originals, makeOriginal };
 }
 
+test('桌面汇总预览显示主表范围、清空与新值，并保留人工字段和真实零值', { skip: !python }, async t => {
+  const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  originals.set(account, makeOriginal('preview.xlsx', ['商家ID', '商家名称', ...rawMetrics], [
+    [merchant, '测试（门店）', '-', 0], ['22', '新增门店', 80, 23], ['33', '仅明细', 90, 10],
+  ]));
+  const state = await getFeishu();
+  state.fields.summary.push({ name: '人工', type: 'text' });
+  state.rows.master.new = { 门店名字: '新增门店' };
+  state.rows.master.missing = { 门店名字: '本周缺店' };
+  state.rows.summary.rec1 = { 门店名称: '测试门店', 门店ID: merchant, 门店经营分: '80', 支付GMV: 99, 人工: '已维护' };
+  state.rows.summary.missing = { 门店名称: '本周缺店', 支付GMV: 12, 人工: '在管' };
+  state.rows.summary.retired = { 门店名称: '退出门店', 门店ID: '44', 支付GMV: 6, 人工: '历史' };
+  await setFeishu(state);
+  await reports.configureRoster({ base, ids: [account] });
+  const batch = await reports.run({ base, start, end, ids: [account] }, root);
+  const before = await getFeishu();
+  assert.equal(batch.completion.detailSync.status, 'verified');
+  assert.equal(before.rows.existing.rec1.支付GMV, 0);
+  assert.ok(Object.values(before.rows.existing).some(row => row.商家ID === '33'));
+
+  const preview = await reports.previewSummary({ id: batch.id });
+  assert.deepEqual(preview.scope, { base, start, end, rosterVersion: batch.roster.version,
+    detailTable: 'existing', masterTable: 'master', summaryTable: 'summary' });
+  assert.deepEqual(preview.blockers, []);
+  assert.deepEqual(preview.counts, { managed: 3, matched: 2, noRecord: 1, outOfScope: 1,
+    affected: 4, clearedMetrics: 3, added: 1 });
+  assert.deepEqual(preview.patch.updates.rec1, {
+    门店经营分: null, 支付GMV: 0, 统计区间: range, 门店数据状态: '本周有记录',
+  });
+  assert.equal(preview.patch.updates.missing.门店数据状态, '本周无记录');
+  assert.equal(preview.patch.updates.retired.门店数据状态, '不在范围');
+  assert.equal(preview.patch.creates[0].门店名称, '新增门店');
+  assert.equal(preview.patch.creates[0].门店ID, undefined);
+  assert.deepEqual(preview.changes.find(row => row.recordId === 'rec1').fields.门店经营分, { before: '80', after: null });
+  assert.deepEqual(preview.expectedRows.map(({ recordId, fields }) => [recordId, fields.人工, fields.门店ID]), [
+    ['rec1', '已维护', merchant], ['missing', '在管', null], ['retired', '历史', '44'], [null, undefined, undefined],
+  ]);
+  const after = await getFeishu();
+  assert.deepEqual(after.rows, before.rows);
+  assert.ok(after.requests.slice(before.requests.length).some(({ command, table }) => command === 'record-list' && table === 'summary'));
+  assert.ok(after.requests.slice(before.requests.length).every(({ command }) => command.endsWith('-list')));
+});
+
+test('桌面预览可按可信ID区分同名门店，缺ID或身份矛盾时整期停发', { skip: !python }, async t => {
+  const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  originals.set(account, makeOriginal('identity.xlsx', ['商家ID', '商家名称', ...rawMetrics], [
+    [merchant, '同名门店', null, 11], ['22', '同名门店', null, 22], ['33', '其他门店', null, 33],
+  ]));
+  const state = await getFeishu();
+  state.fields.master.push(...['门店名字', '门店ID'].map(name => ({ id: name, name, type: 'text' })));
+  state.rows.master = {
+    first: { 门店名字: '同名门店', 门店ID: merchant },
+    second: { 门店名字: '同名门店', 门店ID: '22' },
+    other: { 门店名字: '其他门店', 门店ID: '33' },
+  };
+  state.rows.summary = {
+    first: { 门店名称: '同名门店', 门店ID: merchant },
+    second: { 门店名称: '同名门店', 门店ID: '22' },
+    other: { 门店名称: '其他门店', 门店ID: '33' },
+  };
+  await setFeishu(state);
+  await reports.configureRoster({ base, ids: [account] });
+  const batch = await reports.run({ base, start, end, ids: [account] }, root);
+  const request = { id: batch.id };
+  const distinct = await reports.previewSummary(request);
+  assert.equal(distinct.counts.matched, 3);
+  assert.equal(distinct.patch.updates.first.支付GMV, 11);
+  assert.equal(distinct.patch.updates.second.支付GMV, 22);
+
+  const contradictory = await getFeishu();
+  contradictory.rows.summary.other.门店名称 = '同名门店';
+  await setFeishu(contradictory);
+  let blocked = await reports.previewSummary(request);
+  assert.equal(blocked.patch, null);
+  assert.ok(blocked.blockers.some(issue => issue.code === 'conflicting-name' && issue.records.includes('other')));
+
+  const ambiguous = await getFeishu();
+  ambiguous.rows.summary.other.门店名称 = '其他门店';
+  delete ambiguous.rows.master.first;
+  delete ambiguous.rows.summary.first;
+  delete ambiguous.rows.master.second.门店ID;
+  await setFeishu(ambiguous);
+  blocked = await reports.previewSummary(request);
+  assert.equal(blocked.patch, null);
+  assert.ok(blocked.blockers.some(issue => issue.code === 'ambiguous-name' && issue.merchants.includes(merchant)));
+
+  const duplicate = await getFeishu();
+  duplicate.rows.summary.duplicate = { 门店名称: '重复行', 门店ID: '22' };
+  await setFeishu(duplicate);
+  blocked = await reports.previewSummary(request);
+  assert.equal(blocked.patch, null);
+  assert.ok(blocked.blockers.some(issue => issue.code === 'duplicate-id' && issue.records.includes('duplicate')));
+  const after = await getFeishu();
+  assert.deepEqual(after.rows.summary, duplicate.rows.summary);
+  assert.ok(after.requests.filter(({ table }) => table === 'summary').every(({ command }) => command.endsWith('-list')));
+});
+
+test('桌面预览要求当期明细回读，零匹配停发，百家中匹配一家即可预览', { skip: !python }, async t => {
+  const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  originals.set(account, makeOriginal('sparse.xlsx', ['商家ID', '商家名称', ...rawMetrics], [[merchant, '测试门店', null, 0]]));
+  const state = await getFeishu();
+  state.fields.master.push({ id: '门店名字', name: '门店名字', type: 'text' });
+  state.rows.master = {};
+  state.rows.summary = {};
+  for (let index = 1; index <= 100; index++) {
+    state.rows.master[`rec${index}`] = { 门店名字: `样例门店${index}` };
+    state.rows.summary[`rec${index}`] = { 门店名称: `样例门店${index}`, 支付GMV: 99 };
+  }
+  state.ignoreGmv = true;
+  await setFeishu(state);
+  await reports.configureRoster({ base, ids: [account] });
+  const batch = await reports.run({ base, start, end, ids: [account] }, root);
+  const request = { id: batch.id };
+  await assert.rejects(reports.previewSummary(request), /回读核验/);
+  const recovered = await getFeishu();
+  assert.ok(recovered.requests.every(({ table }) => table !== 'summary'));
+  recovered.ignoreGmv = false;
+  await setFeishu(recovered);
+  assert.equal((await reports.resume(request)).completion.detailSync.status, 'verified');
+  const blocked = await reports.previewSummary(request);
+  assert.equal(blocked.counts.matched, 0);
+  assert.equal(blocked.patch, null);
+  assert.ok(blocked.blockers.some(issue => issue.code === 'zero-match'));
+
+  const named = await getFeishu();
+  named.rows.master.rec1.门店名字 = named.rows.summary.rec1.门店名称 = '测试门店';
+  await setFeishu(named);
+  const partial = await reports.previewSummary(request);
+  assert.equal(partial.counts.matched, 1);
+  assert.equal(partial.counts.noRecord, 99);
+  assert.equal(partial.counts.clearedMetrics, 99);
+  assert.equal(partial.patch.updates.rec1.支付GMV, 0);
+  assert.equal(partial.patch.updates.rec100.支付GMV, null);
+  assert.equal(partial.expectedRows.length, 100);
+  t.mock.timers.setTime(Date.parse('2026-12-18T03:00:00Z'));
+  await assert.rejects(reports.previewSummary(request), /最近结束的完整统计周/);
+  const after = await getFeishu();
+  assert.deepEqual(after.rows.summary, named.rows.summary);
+  assert.ok(after.requests.filter(({ table }) => table === 'summary').every(({ command }) => command.endsWith('-list')));
+});
+
 test('应报名单每个 Base 独立，已结束统计周首次采集后冻结，例行调整下周生效', { skip: !python }, async t => {
   const { reports, root, getFeishu } = await fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T03:00:00Z') });
