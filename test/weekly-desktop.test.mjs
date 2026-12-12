@@ -428,50 +428,70 @@ test('恢复发布时发现汇总字段或目标表变化，保留待恢复且�
 });
 
 test('字段创建回执不确定时只恢复唯一正确字段，保留原发布', async t => {
-  for (const failure of ['field-list', 'field-create']) {
-    await t.test(failure, async t => {
+  for (const [name, response] of [
+    ['统计区间', 'field-list'],
+    ['统计区间', 'field-create'],
+    ['门店数据状态', 'field-list'],
+    ['门店数据状态', 'field-create'],
+  ]) {
+    await t.test(`${name} ${response}`, async t => {
       const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
       const initial = await getFeishu();
-      initial.fields.summary = initial.fields.summary.filter(field => field.name !== '统计区间');
+      initial.fields.summary = initial.fields.summary.filter(field => field.name !== name);
       await setFeishu(initial);
       const { confirmation } = await reports.previewSummary(request);
-      await setFeishu({ ...await getFeishu(), failAfterFieldCreate: failure, requests: [] });
-      await assert.rejects(reports.publishSummary({ ...request, confirmation }));
+      await setFeishu({ ...await getFeishu(), failAfterFieldCreate: { name, response }, requests: [] });
+      await assert.rejects(reports.publishSummary({ ...request, confirmation }),
+        response === 'field-list' ? /模拟字段列表失败/ : /field-create 未返回有效回执/);
       const client = restart();
       const { publicationId } = await client.publicationStatus({ base });
       const pending = await getFeishu();
+      const created = { id: `created:${name}`, name, type: 'text' };
+      assert.deepEqual(pending.fields.summary.filter(field => field.name === name), [created]);
+      assert.deepEqual(pending.requests.filter(item => item.command === 'field-create').map(item => item.body.name), [name]);
       const absent = structuredClone(pending);
-      absent.fields.summary = absent.fields.summary.filter(field => field.name !== '统计区间');
+      absent.fields.summary = absent.fields.summary.filter(field => field.name !== name);
       await setFeishu({ ...absent, requests: [] });
       await assert.rejects(client.resumeSummary({ base, publicationId }), /回执不确定/);
-      assert.ok((await client.publicationStatus({ base })).missing?.token);
+      const { missing } = await client.publicationStatus({ base });
+      assert.ok(missing?.token);
+      assert.deepEqual(missing.labels, [name]);
       assert.ok(!(await getFeishu()).requests.some(item => item.command === 'field-create'));
+      const fieldConflict = new RegExp(`汇总字段「${name}」的 ID 或类型已改变`);
       const conflicts = [
-        state => { state.fields.summary.find(field => field.name === '统计区间').type = 'number'; },
-        state => { state.fields.summary.push({ id: 'other', name: '统计区间', type: 'text' }); },
-        state => { state.fields.summary.push({ id: 'other', name: '门店数据状态', type: 'text' }); },
-        state => { state.fields.summary.find(field => field.name === '支付GMV').id = 'other'; },
-        state => { state.fields.existing.find(field => field.name === '运营').from = 'summary'; },
+        [fieldConflict, state => { state.fields.summary.find(field => field.name === name).type = 'number'; }],
+        [fieldConflict, state => { state.fields.summary.push({ ...created, id: 'other' }); }],
+        [/汇总字段「支付GMV」/, state => { state.fields.summary.find(field => field.name === '支付GMV').id = 'other'; }],
+        [/无法从已核验明细的运营引用定位门店主表/, state => {
+          state.fields.existing.find(field => field.name === '运营').from = 'summary';
+        }],
       ];
-      for (const change of conflicts) {
+      if (name === '统计区间') {
+        conflicts.push([/汇总字段「门店数据状态」/, state => {
+          state.fields.summary.push({ id: 'other', name: '门店数据状态', type: 'text' });
+        }]);
+      }
+      for (const [error, change] of conflicts) {
         const state = structuredClone(pending);
         change(state);
         await setFeishu({ ...state, requests: [] });
-        await assert.rejects(client.resumeSummary({ base, publicationId }));
-        assert.ok(!(await getFeishu()).requests.some(item => item.table === 'summary'
-          && !item.command.endsWith('-list')));
+        await assert.rejects(client.resumeSummary({ base, publicationId }), error);
+        const blocked = await getFeishu();
+        assert.equal(blocked.rows.publications.rec1.发布状态, '待恢复');
+        assert.ok(!blocked.requests.some(item => item.table === 'summary' && !item.command.endsWith('-list')));
       }
       await setFeishu(pending);
       const result = await client.resumeSummary({ base, publicationId });
       const after = await getFeishu();
       assert.equal(result.publicationId, publicationId);
       assert.equal(result.status, '已发布');
-      assert.equal(after.fields.summary.filter(field => field.name === '统计区间').length, 1);
-      assert.equal(after.requests.filter(item => item.command === 'field-create'
-        && item.body.name === '统计区间').length, 1);
+      assert.deepEqual(after.fields.summary.filter(field => field.name === name), [created]);
+      assert.deepEqual(after.requests.filter(item => item.command === 'field-create').map(item => item.body.name),
+        name === '统计区间' ? [name, '门店数据状态'] : [name]);
       assert.deepEqual(after.rows.publications.rec1, { 发布ID: publicationId, 统计区间: range, 发布状态: '已发布' });
       assert.equal(after.rows.summary.rec1.支付GMV, 0);
       assert.equal(after.rows.summary.rec2.支付GMV, 23);
+      assert.equal(after.rows.summary.rec1.门店数据状态, '本周有记录');
     });
   }
 });

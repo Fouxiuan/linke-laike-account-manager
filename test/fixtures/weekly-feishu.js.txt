@@ -12,6 +12,8 @@ if (process.argv[2] === 'base') {
   const state = JSON.parse(fs.readFileSync(path, 'utf8'));
   state.requests.push({ command, table, body });
   const rows = state.rows[table];
+  const fieldFailure = command === 'field-create' && state.failAfterFieldCreate?.name === body.name
+    ? state.failAfterFieldCreate.response : undefined;
   let data;
   if (state.rejectCreate === (command === 'table-create' ? 'log' : command === 'record-batch-create' ? table : false)
       && state.rejectCreate) {
@@ -38,7 +40,8 @@ if (process.argv[2] === 'base') {
       assert.equal(body.type, 'text');
       assert.ok(!state.fields[table].some(field => field.name === body.name));
       state.fields[table].push({ ...body, id: `created:${body.name}` });
-      if (state.failAfterFieldCreate === 'field-list') state.failFieldList = true;
+      if (fieldFailure) delete state.failAfterFieldCreate;
+      if (fieldFailure === 'field-list') state.failFieldList = true;
       data = {};
       break;
     case 'table-copy':
@@ -55,7 +58,6 @@ if (process.argv[2] === 'base') {
     case 'field-list':
       if (table === 'summary' && state.failFieldList) {
         delete state.failFieldList;
-        delete state.failAfterFieldCreate;
         fs.writeFileSync(path, JSON.stringify(state));
         console.log(JSON.stringify({ ok: false, error: { message: '模拟字段列表失败' } }));
         process.exit(1);
@@ -96,11 +98,7 @@ if (process.argv[2] === 'base') {
       assert.fail(`No synthetic response for ${command}`);
   }
   fs.writeFileSync(path, JSON.stringify(state));
-  const lost = (command === 'field-create' && state.failAfterFieldCreate === 'field-create')
+  const lost = fieldFailure === 'field-create'
     || (command === 'record-batch-create' && (state.loseCreateAck || state.loseTableAck === table));
-  if (lost && command === 'field-create') {
-    delete state.failAfterFieldCreate;
-    fs.writeFileSync(path, JSON.stringify(state));
-  }
   console.log(lost ? '' : JSON.stringify({ ok: true, data }));
 }
