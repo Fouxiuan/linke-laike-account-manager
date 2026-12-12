@@ -188,6 +188,7 @@ def preview_summary(base, job):
     if blockers:
         return preview
 
+    preview["masterRows"] = masters
     managed = {record: master for master, record in pairs.items() if record is not None}
     added = [master for master, record in pairs.items() if record is None]
     counts.update(noRecord=len(masters) - len(matches), outOfScope=len(existing) - len(managed), added=len(added))

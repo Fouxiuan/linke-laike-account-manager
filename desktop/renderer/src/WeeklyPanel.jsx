@@ -25,6 +25,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
   const [root, setRoot] = useState('');
   const [job, setJob] = useState(null);
   const [history, setHistory] = useState([]);
+  const [publications, setPublications] = useState([]);
   const [choices, setChoices] = useState({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -40,6 +41,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       if (last) { setRoot(last.root); setBase(last.base); }
     }).catch(error => setError(error.message));
     if (open) api.reportHistory().then(setHistory).catch(error => setError(error.message));
+    if (open) api.reportPublications().then(setPublications).catch(error => setError(error.message));
   }, [open]);
   async function loadRoster() {
     const next = await api.reportRoster({ base, ...(start && end ? { start, end } : {}) });
@@ -52,6 +54,15 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
     try { await action(); }
     catch (error) { setError(error.message); }
     finally { setRosterBusy(false); }
+  }
+  async function publish(action) {
+    setRosterBusy(true); setError('');
+    try { await action(); }
+    catch (error) { setError(error.message); }
+    finally {
+      await api.reportPublications().then(setPublications).catch(error => setError(error.message));
+      setRosterBusy(false);
+    }
   }
   async function run(resume, confirmedMissing = false) {
     setBusy(true); setError('');
@@ -127,16 +138,35 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       <Button type="primary" loading={busy} disabled={rosterBusy || !ids.length || !root || !base || !start || !end || end < start}
         onClick={() => run(false)}>导出全部商家并同步飞书</Button>
       {error && <Alert type="error" message={error} />}
+      {publications.map(({ publicationId, scope, status, missing }) => <Alert key={publicationId}
+        type={status === '已发布' ? 'success' : 'warning'}
+        message={`最新汇总 · ${scope.start} 至 ${scope.end} · ${status}`}
+        description={<>
+          Base {scope.base}{status !== '已发布' && ' · 整期暂不可用，恢复将沿用原确认结果'}
+          {missing && <details><summary>{missing.message}</summary>
+            <ul>{missing.labels.map((label, index) => <li key={index}>{label}</li>)}</ul>
+          </details>}
+        </>}
+        action={status !== '已发布' && <Space orientation="vertical">
+          <Button disabled={rosterBusy} onClick={() =>
+            publish(() => api.resumeReportSummary({ base: scope.base, publicationId }))}>恢复原发布</Button>
+          {missing && <Popconfirm title="已在飞书核实上次请求已结束、缺失项未写入？"
+            description="将再次读取飞书，仅补传仍缺失的项目。若上次写入仍在处理，可能造成重复。"
+            onConfirm={() => publish(() => api.resumeReportSummary({ base: scope.base, publicationId, confirmedMissing: missing.token }))}>
+            <Button disabled={rosterBusy}>已核对，补传缺项</Button>
+          </Popconfirm>}
+        </Space>} />)}
       {history.length > 1 && <Select aria-label="历史运行批次" value={job?.id} disabled={rosterBusy} onChange={async id => {
         try { setJob(await api.reportBatch({ id })); setChoices({}); } catch (error) { setError(error.message); }
       }} options={history.map(item => ({ value: item.id, label: `${item.start} 至 ${item.end} · ${item.id.slice(0, 8)}` }))} />}
       {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
         <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
           {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
-        {job.publicationWindow.eligible && completion?.complete && completion.detailSync.status === 'verified' &&
+        {open && !publications.some(item => item.scope.base === job.base) &&
+          job.publicationWindow.eligible && completion?.complete && completion.detailSync.status === 'verified' &&
           <WeeklySummaryPreview key={JSON.stringify([job.id, completion.rosterVersion,
             completion.originals.map(original => original.originalToken), completion.choices])}
-            id={job.id} disabled={rosterBusy} />}
+            id={job.id} disabled={rosterBusy} onPublish={payload => publish(() => api.publishReportSummary(payload))} />}
         {completion && <fieldset><legend>本期跨批应报核验</legend>
           <p>已收齐 {completion.originals.length} / {job.roster.accounts.length} 个应报账号
             {completion.complete && ` · ${weekDetailStatus[completion.detailSync.status]}`}</p>

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { assertAccountId } from './profile-ops.mjs';
@@ -34,7 +34,8 @@ export function baseId(input) {
 function worker(job, rpc, timeout, signal) {
   const proc = spawn(process.env.WEEKLY_PYTHON || 'python', ['-u', join(scripts, 'worker.py')], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
-    env: { ...process.env, PYTHONPATH: join(scripts, '../..', '.local', 'weekly-python'),
+    env: { ...process.env, PYTHONPATH: [join(scripts, '../..', '.local', 'weekly-python'), process.env.PYTHONPATH]
+      .filter(Boolean).join(delimiter),
       PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ANONYMIZED_TELEMETRY: 'false', BROWSER_USE_SETUP_LOGGING: 'false' },
   });
   return new Promise((resolve, reject) => {
@@ -224,6 +225,7 @@ const rosterKey = base => `weekly-roster:${base}`;
 const snapshotKey = ({ base, start, end }) => `weekly-roster:${base}:${start}:${end}`;
 const detailKey = job => `${snapshotKey(job)}:detail`;
 const choiceKey = job => `${snapshotKey(job)}:choices`;
+const publicationKey = base => `weekly-publication:${base}`;
 const evidenceTokens = originals => originals.map(({ originalToken }) => originalToken);
 const sameWeek = (left, right) => left.base === right.base && left.start === right.start && left.end === right.end;
 
@@ -288,18 +290,75 @@ export class WeeklyReports {
       publicationWindow: { ...window, eligible } };
   }
 
+  async summaryInput(id) {
+    const job = await this.latest(assertAccountId(id));
+    if (!job?.publicationWindow.eligible) throw new WeeklyError('仅最近结束的完整统计周可预览汇总');
+    const { completion } = job;
+    if (!completion?.complete || completion.detailSync.status !== 'verified' || !completion.detailSync.table) {
+      throw new WeeklyError('请先收齐应报原件并完成明细回读核验');
+    }
+    const { base, start, end, rosterVersion, originals, detailSync, choices } = completion;
+    return { base, start, end, rosterVersion, originals, detailSync, detailTable: detailSync.table, choices };
+  }
+
   async previewSummary({ id }) {
     return this.locked(async () => {
-      const job = await this.latest(assertAccountId(id));
-      if (!job?.publicationWindow.eligible) throw new WeeklyError('仅最近结束的完整统计周可预览汇总');
-      const { completion } = job;
-      if (!completion?.complete || completion.detailSync.status !== 'verified' || !completion.detailSync.table) {
-        throw new WeeklyError('请先收齐应报原件并完成明细回读核验');
-      }
-      const { base, start, end, rosterVersion, originals, detailSync } = completion;
-      return worker({ mode: 'preview-summary', base, start, end, rosterVersion, originals,
-        detailTable: detailSync.table, choices: completion.choices || {} }, null, 1_800_000);
+      const inputs = await this.summaryInput(id);
+      return worker({ mode: 'preview-summary', base: inputs.base, inputs }, null, 1_800_000);
     });
+  }
+
+  async publicationStatus({ base }) {
+    const state = await this.storage.read(publicationKey(baseId(base)));
+    if (!state) return null;
+    const { publicationId, scope, status, missing } = state;
+    return { publicationId, scope, status: status === '更新中' && !this.busy ? '待恢复' : status,
+      missing: missing && { message: missing.message, token: missing.token, labels: missing.labels } };
+  }
+
+  async publications() {
+    const bases = new Set((await this.history()).map(item => item.base));
+    const states = await Promise.all([...bases].map(base => this.publicationStatus({ base })));
+    return states.filter(Boolean);
+  }
+
+  async publishSummary({ id, confirmation }) {
+    return this.locked(async () => {
+      if (!confirmation || typeof confirmation !== 'string') throw new WeeklyError('请先确认汇总预览');
+      const batch = await this.storage.read(`weekly-batch:${assertAccountId(id)}`);
+      if (!batch) throw new WeeklyError('批次已改变，请刷新');
+      const previous = await this.publicationStatus(batch);
+      if (previous) throw new WeeklyError(previous.status === '已发布' ? '该 Base 已发布过汇总' : '请先恢复未完成的发布');
+      const inputs = await this.summaryInput(id);
+      return this.writeSummary({ mode: 'publish-summary', base: inputs.base, inputs, confirmation, publicationId: randomUUID() });
+    });
+  }
+
+  async resumeSummary({ base: input, publicationId, confirmedMissing }) {
+    return this.locked(async () => {
+      const base = baseId(input);
+      const state = await this.storage.read(publicationKey(base));
+      if (!state || state.publicationId !== publicationId || state.status === '已发布' || state.scope.base !== base) {
+        throw new WeeklyError('待恢复的发布已改变，请刷新');
+      }
+      return this.writeSummary({ mode: 'resume-summary', base, state, confirmedMissing });
+    });
+  }
+
+  async writeSummary(job) {
+    const key = publicationKey(job.base);
+    const result = await worker(job, async msg => {
+      if (msg.kind === 'begin') {
+        const window = publicationWindow();
+        if (job.inputs.start !== window.start || job.inputs.end !== window.end) {
+          throw new WeeklyError('发布窗口已改变，请重新预览最近结束的完整统计周');
+        }
+      } else if (msg.kind !== 'checkpoint') throw new WeeklyError('周报返回了无效请求');
+      await this.storage.write(key, msg.state);
+      return true;
+    }, 1_800_000);
+    await this.storage.write(key, result);
+    return this.publicationStatus(job);
   }
 
   async rosterAccounts(ids, previous = []) {

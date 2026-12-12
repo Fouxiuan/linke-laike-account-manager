@@ -151,9 +151,9 @@ async def export(job):
 
 
 def process(job):
-    if job["mode"] == "preview-summary":
-        from summary import preview_summary
-        return preview_summary(Base(job["base"]), job)
+    if job["mode"] in ("preview-summary", "publish-summary", "resume-summary"):
+        from publication import publication
+        return publication(Base(job["base"]), job, request)
     if job["mode"] == "export":
         return asyncio.run(export(job))
     if job["mode"] == "inspect":

@@ -13,9 +13,32 @@ if (process.argv[2] === 'base') {
   state.requests.push({ command, table, body });
   const rows = state.rows[table];
   let data;
+  if (state.rejectCreate === (command === 'table-create' ? 'log' : command === 'record-batch-create' ? table : false)
+      && state.rejectCreate) {
+    delete state.rejectCreate;
+    fs.writeFileSync(path, JSON.stringify(state));
+    console.log(JSON.stringify({ ok: false, error: { message: '模拟拒绝新增，未写入' } }));
+    process.exit(1);
+  }
   switch (command) {
     case 'base-block-list':
       data = { blocks: state.blocks };
+      break;
+    case 'table-create':
+      assert.equal(body, null);
+      assert.equal(flag('--name'), '周数据发布记录');
+      assert.ok(!state.rows.publications);
+      state.fields.publications = JSON.parse(flag('--fields'));
+      state.rows.publications = {};
+      state.blocks.push({ id: 'publications', name: flag('--name'), type: 'table' });
+      data = { table_id: 'publications' };
+      break;
+    case 'field-create':
+      assert.equal(table, 'summary');
+      assert.equal(body.type, 'text');
+      assert.ok(!state.fields[table].some(field => field.name === body.name));
+      state.fields[table].push(body);
+      data = {};
       break;
     case 'table-copy':
       assert.equal(flag('--range'), 'schema');
@@ -33,7 +56,8 @@ if (process.argv[2] === 'base') {
       break;
     case 'record-list': {
       const fields = process.argv.flatMap((value, index) => value === '--field-id' ? [process.argv[index + 1]] : []);
-      const visible = table === 'new-week' && state.hideCreated ? {} : rows;
+      const visible = table === 'new-week' && state.hideCreated ? {} : { ...rows };
+      if (table === 'summary' && state.hideSummary) delete visible.rec2;
       data = { fields, record_id_list: Object.keys(visible), has_more: false,
         data: Object.values(visible).map(row => fields.map(field =>
           field === '采集日期' && row[field] ? Date.parse(row[field]) : row[field] ?? null)) };
@@ -49,6 +73,7 @@ if (process.argv[2] === 'base') {
       data = {};
       break;
     case 'record-batch-create':
+      assert.ok(body.create_records.length <= 200);
       data = { record_id_list: body.create_records.map(fields => {
         const record = `rec${Object.keys(rows).length + 1}`;
         assert.ok(!rows[record]);
@@ -60,5 +85,6 @@ if (process.argv[2] === 'base') {
       assert.fail(`No synthetic response for ${command}`);
   }
   fs.writeFileSync(path, JSON.stringify(state));
-  console.log(state.loseCreateAck && command === 'record-batch-create' ? '' : JSON.stringify({ ok: true, data }));
+  const lost = command === 'record-batch-create' && (state.loseCreateAck || state.loseTableAck === table);
+  console.log(lost ? '' : JSON.stringify({ ok: true, data }));
 }

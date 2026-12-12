@@ -1,0 +1,209 @@
+import json
+from contextlib import suppress
+from hashlib import sha256
+from uuid import uuid4
+
+from feishu import same_cell
+from summary import METRICS, PERIOD, STATUS, STORE_ID, SUMMARY_NAME, field_schema, preview_summary
+
+
+LOG = "周数据发布记录"
+LOG_FIELDS = ["发布ID", PERIOD, "发布状态"]
+MANAGED = [SUMMARY_NAME, STORE_ID, PERIOD, STATUS, *METRICS]
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def snapshot(inputs, preview):
+    expected = [{"recordId": row["recordId"], "fields": {key: row["fields"].get(key) for key in MANAGED}}
+                for row in preview["expectedRows"]]
+    patch = preview["patch"]
+    return dict(inputs=inputs, scope=preview["scope"], masterRows=preview["masterRows"],
+                expectedRows=sorted(expected, key=canonical), changes=sorted(preview["changes"], key=canonical),
+                patch=dict(creates=sorted(patch["creates"], key=canonical), updates=patch["updates"]))
+
+
+def log_table(base):
+    tables = [block["id"] for block in base.call("base-block-list")["blocks"]
+              if block["type"] == "table" and block["name"] == LOG]
+    if len(tables) > 1:
+        raise ValueError("无法唯一定位周数据发布记录")
+    return tables[0] if tables else None
+
+
+def publication_blocker(base, log):
+    if not log:
+        return None
+    schema = field_schema(base, log)
+    if any(schema.get(name, {}).get("type") != "text" for name in LOG_FIELDS):
+        raise ValueError("周数据发布记录字段异常")
+    records = [fields for _, fields in base.records(log, LOG_FIELDS)]
+    if not records:
+        return None
+    current = next((row for row in records if row.get("发布状态") != "已发布"), records[-1])
+    return {"code": "existing-publication",
+            "message": f"该 Base {current.get(PERIOD)} {current.get('发布状态')}，请核对原发布记录"}
+
+
+def create_rows(base, table, rows):
+    result = base.call("record-batch-create", "--table-id", table, body={"create_records": rows})
+    ids = result.get("record_id_list")
+    if (not isinstance(ids, list) or len(ids) != len(rows) or any(not isinstance(key, str) or not key for key in ids)
+            or len(set(ids)) != len(ids) or result.get("ignored_fields")):
+        raise ValueError("新增回执不确定，请核对飞书")
+
+
+def update_rows(base, table, rows):
+    result = base.call("record-batch-update", "--table-id", table, body={"update_records": rows})
+    if result.get("ignored_fields"):
+        raise ValueError("飞书忽略了部分更新字段，请核对飞书")
+
+
+def remaining(base, state):
+    actual = dict(base.records(state["scope"]["summaryTable"], MANAGED))
+    expected = {row["recordId"]: row["fields"] for row in state["expectedRows"] if row["recordId"]}
+    if expected.keys() - actual.keys():
+        raise ValueError("汇总回读缺少原记录")
+    creates = state["patch"]["creates"]
+    submitted = state.get("submitted", 0)
+    additions = {(row.get(STORE_ID), row[SUMMARY_NAME]): index for index, row in enumerate(creates[:submitted])}
+    allowed = dict(state["patch"]["updates"])
+    for record in actual.keys() - expected.keys():
+        row = actual[record]
+        index = additions.pop((row.get(STORE_ID), row.get(SUMMARY_NAME)), None)
+        if index is None:
+            raise ValueError("汇总回读出现未确认的记录")
+        expected[record] = allowed[record] = creates[index]
+    updates = {}
+    for record, fields in expected.items():
+        for key in MANAGED:
+            if key not in actual[record]:
+                raise ValueError(f"汇总回读缺少字段「{key}」")
+            if not same_cell(key, actual[record][key], fields.get(key)):
+                if key not in allowed.get(record, {}):
+                    raise ValueError(f"汇总回读不一致：{record}「{key}」")
+                updates.setdefault(record, {})[key] = allowed[record][key]
+    return list(additions.values()), updates
+
+
+def verify_summary(base, state):
+    missing, updates = remaining(base, state)
+    unsent = len(state["patch"]["creates"]) - state.get("submitted", 0)
+    if missing or updates or unsent:
+        raise ValueError(f"汇总回读不一致：缺少 {len(missing) + unsent} 行，{len(updates)} 行未写齐")
+
+
+def write_summary(base, state, checkpoint):
+    table = state["scope"]["summaryTable"]
+    schema = field_schema(base, table)
+    for field in (PERIOD, STATUS):
+        if field not in schema:
+            pending = state.get("creatingField") == field
+            state["creatingField"] = field
+            checkpoint(f"汇总字段「{field}」", [field] if pending else [])
+            base.call("field-create", "--table-id", table, body={"name": field, "type": "text"})
+    missing, changes = remaining(base, state)
+    creates = state["patch"]["creates"]
+    if missing:
+        labels = [creates[index][SUMMARY_NAME] + (f"（{creates[index][STORE_ID]}）" if STORE_ID in creates[index] else "")
+                  for index in missing]
+        checkpoint("汇总新增", missing, labels)
+        for offset in range(0, len(missing), 200):
+            create_rows(base, table, [creates[index] for index in missing[offset:offset + 200]])
+    for offset in range(state.get("submitted", 0), len(creates), 200):
+        batch = creates[offset:offset + 200]
+        state["submitted"] = offset + len(batch)
+        checkpoint()
+        create_rows(base, table, batch)
+    updates = list(changes.items())
+    for offset in range(0, len(updates), 200):
+        update_rows(base, table, dict(updates[offset:offset + 200]))
+    verify_summary(base, state)
+
+
+def publication(base, job, request):
+    if job["mode"] == "resume-summary":
+        return publish(base, job["state"], log_table(base), request, job.get("confirmedMissing"))
+    preview_only = job["mode"] == "preview-summary"
+    inputs = job["inputs"]
+    preview = preview_summary(base, inputs)
+    log = log_table(base)
+    blocker = publication_blocker(base, log)
+    if blocker:
+        preview["blockers"].append(blocker)
+        preview.update(patch=None, expectedRows=[], changes=[])
+    if preview["blockers"]:
+        if preview_only:
+            return preview
+        raise ValueError(preview["blockers"][0]["message"] + "，请重新预览")
+    state = snapshot(inputs, preview)
+    confirmation = sha256(canonical(state).encode()).hexdigest()
+    if preview_only:
+        return {**preview, "confirmation": confirmation}
+    if confirmation != job["confirmation"]:
+        raise ValueError("原件、范围或变更已改变，请重新预览并确认")
+    state.update(publicationId=job["publicationId"], status="更新中", log=log)
+    request("begin", state=state)
+    return publish(base, state, log, request)
+
+
+def publish(base, state, log, request, confirmed=None):
+    previous = state.pop("missing", None)
+
+    def checkpoint(kind=None, missing=None, labels=None):
+        if missing and not (previous and previous["token"] == confirmed and previous["kind"] == kind
+                            and set(missing).issubset(previous["items"])):
+            message = f"{kind}回执不确定，仍缺 {len(missing)} 项，请核对飞书"
+            state["missing"] = dict(kind=kind, items=missing, labels=labels or missing, message=message, token=str(uuid4()))
+            request("checkpoint", state=state)
+            raise ValueError(message)
+        request("checkpoint", state=state)
+
+    inputs = state["inputs"]
+    if state["log"] and state["log"] != log:
+        raise ValueError("周数据发布记录表已改变，请核对飞书")
+    if not log:
+        missing = state.get("creatingLog")
+        state["creatingLog"] = True
+        checkpoint("发布记录表", [LOG] if missing else [])
+        fields = [{"name": name, "type": "text"} for name in LOG_FIELDS]
+        base.call("table-create", "--name", LOG, "--fields", json.dumps(fields, ensure_ascii=False))
+        log = log_table(base)
+        if not log:
+            raise ValueError("发布记录表创建回执不确定")
+    metadata = {"发布ID": state["publicationId"], PERIOD: f"{inputs['start']}至{inputs['end']}", "发布状态": "更新中"}
+    try:
+        records = dict(base.records(log, LOG_FIELDS))
+        if not records:
+            missing = state.get("creatingRecord")
+            state.update(log=log, creatingRecord=True)
+            checkpoint("发布记录新增", [log] if missing else [], [state["publicationId"]])
+            create_rows(base, log, [metadata])
+            records = dict(base.records(log, LOG_FIELDS))
+        if len(records) != 1:
+            raise ValueError("发布记录不一致，请检查其他客户端")
+        record, fields = next(iter(records.items()))
+        status = fields.get("发布状态")
+        if fields != {**metadata, "发布状态": status} or status not in ("更新中", "待恢复", "已发布"):
+            raise ValueError("发布记录不一致，请检查其他客户端")
+        if status == "已发布":
+            verify_summary(base, state)
+        else:
+            if status == "待恢复":
+                update_rows(base, log, {record: {"发布状态": "更新中"}})
+                if dict(base.records(log, LOG_FIELDS)) != {record: metadata}:
+                    raise ValueError("无法确认更新中状态")
+            write_summary(base, state, checkpoint)
+            update_rows(base, log, {record: {"发布状态": "已发布"}})
+            if dict(base.records(log, LOG_FIELDS)) != {record: {**metadata, "发布状态": "已发布"}}:
+                raise ValueError("已发布回执不确定")
+    except Exception:
+        with suppress(Exception):
+            records = dict(base.records(log, LOG_FIELDS))
+            owned = {record: {"发布状态": "待恢复"} for record, fields in records.items() if fields == metadata}
+            if len(owned) == 1:
+                update_rows(base, log, owned)
+        raise
+    return dict(publicationId=state["publicationId"], scope=state["scope"], status="已发布")

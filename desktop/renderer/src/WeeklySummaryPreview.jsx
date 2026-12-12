@@ -1,10 +1,10 @@
 import { useState } from 'react';
-import { Alert, Button } from 'antd';
+import { Alert, Button, Popconfirm } from 'antd';
 
 const storeLabel = ({ name, storeId }) => storeId ? `${name}（${storeId}）` : name;
 const valueLabel = value => value == null || value === '' ? '空' : String(value);
 
-export default function WeeklySummaryPreview({ id, disabled }) {
+export default function WeeklySummaryPreview({ id, disabled, onPublish }) {
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -32,7 +32,17 @@ export default function WeeklySummaryPreview({ id, disabled }) {
           {merchants?.length > 0 && ` · 商家 ID ${merchants.join('、')}`}
           {records?.length > 0 && ` · 记录 ${records.join('、')}`}
         </li>)}</ul>
-      </> : <SummaryChanges counts={preview.counts} changes={preview.changes} />}
+      </> : <>
+        <SummaryChanges counts={preview.counts} changes={preview.changes} />
+        <Popconfirm title={`确认首次覆盖 ${preview.scope.start} 至 ${preview.scope.end} 的汇总？`}
+          description={`影响 ${preview.counts.affected} 家，清空 ${preview.counts.clearedMetrics} 项指标。`}
+          onConfirm={() => {
+            setPreview(null);
+            return onPublish({ id, confirmation: preview.confirmation });
+          }}>
+          <Button type="primary" disabled={disabled || !preview.confirmation}>确认覆盖并发布</Button>
+        </Popconfirm>
+      </>}
     </>}
   </fieldset>;
 }
