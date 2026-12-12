@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from workbook import ID, cell
 
@@ -83,10 +83,14 @@ def target_table(base, start, end, journal, checkpoint):
     if not table:
         if journal.get("copy_pending"):
             raise ValueError("建表回执不确定，请在飞书核对新表并移入周数据目录")
-        previous_end = start - timedelta(days=1)
-        previous_start = previous_end - timedelta(days=6)
-        previous = [item for item in tables if item["name"] == week_name(previous_start, previous_end)
-                    and item.get("parent_id") == folder]
+        days_since_friday = (start.weekday() - 4) % 7
+        for days in (1, days_since_friday + 1):
+            previous_end = start - timedelta(days=days)
+            previous_start = previous_end - timedelta(days=6)
+            previous = [item for item in tables if item["name"] == week_name(previous_start, previous_end)
+                        and item.get("parent_id") == folder]
+            if previous:
+                break
         if len(previous) != 1:
             raise ValueError("未找到唯一的紧邻上一期周表")
         periods = {row.get("统计区间") for _, row in base.records(previous[0]["id"], ["统计区间"])}
@@ -104,12 +108,11 @@ def target_table(base, start, end, journal, checkpoint):
     return table
 
 
-def sync(base, ready, job, journal, checkpoint, master=None):
+def sync(base, ready, job, journal, checkpoint):
     start, end = map(date.fromisoformat, [job["start"], job["end"]])
     table = target_table(base, start, end, journal, checkpoint)
-    result = sync_rows(base, table, ready, job, journal, checkpoint)
-    result["summary"] = sync_summary(base, ready, journal, checkpoint, master)
-    return result
+    sync_rows(base, table, ready, job, journal, checkpoint)
+    return {"status": "verified", "table": table, "verifiedRows": len(ready)}
 
 
 SUMMARY_FIELDS = {
@@ -126,64 +129,26 @@ def normalize_name(name):
                    if not char.isspace() and unicodedata.category(char)[0] not in {"P", "S", "Z", "C"})
 
 
-def sync_summary(base, ready, journal, checkpoint, master=None):
-    tables = [item for item in base.call("base-block-list")["blocks"]
-              if item["name"] == "周数据最新汇总" and item["type"] == "table"]
-    if len(tables) != 1:
-        raise ValueError("无法唯一定位周数据最新汇总表")
-    table = tables[0]["id"]
-    schema = {field["name"]: field for field in base.call("field-list", "--table-id", table)["fields"]}
-    required = {"门店名称", "门店ID"} | set(SUMMARY_FIELDS.values())
-    if required - schema.keys():
-        raise ValueError("周数据最新汇总缺少必要字段")
-    if any(schema[name]["type"] != "text" for name in ("门店名称", "门店ID")) or any(
-            schema[target]["type"] not in {"text", "number"} for target in SUMMARY_FIELDS.values()):
-        raise ValueError("周数据最新汇总字段类型异常")
-    if master is None:
-        operator = next(field for field in base.call("field-list", "--table-id", journal["table"])["fields"]
-                        if field["name"] == "运营")
-        master = operator["from"]
-    canonical = set()
-    for _, row in base.records(master, ["门店名字"]):
-        name = (row.get("门店名字") or "").strip()
-        if name:
-            canonical.add(normalize_name(name))
-    week_names = {}
-    for merchant, data in ready.items():
-        name = (data.get("商家名称") or "").strip()
-        if name:
-            week_names.setdefault(normalize_name(name), {})[merchant] = data
-    by_name = {}
-    for record, row in base.records(table, sorted(required)):
-        name = (row.get("门店名称") or "").strip()
-        if name:
-            by_name.setdefault(normalize_name(name), []).append((record, row))
-    updates, matched = {}, 0
-    for key, rows in by_name.items():
-        if key not in canonical:
-            continue
-        merchants = week_names.get(key, {})
-        record, old = rows[0]
-        data = next(iter(merchants.values())) if len(merchants) == 1 else {}
-        if data:
-            matched += 1
-        values = {target: cell(data.get(source), schema[target]) if data.get(source) not in (None, "", "-") else None
-                  for source, target in SUMMARY_FIELDS.items()}
-        if record and len(merchants) == 1 and old.get("门店ID") != next(iter(merchants)):
-            values["门店ID"] = next(iter(merchants))
-        delta = {key: value for key, value in values.items() if old.get(key) != value}
-        if delta:
-            updates[record] = delta
-    keys = list(updates)
-    for offset in range(0, len(keys), 200):
-        batch = {key: updates[key] for key in keys[offset:offset + 200]}
-        ack = base.call("record-batch-update", "--table-id", table, body={"update_records": batch})
-        if ack.get("ignored_fields"):
-            raise ValueError("飞书忽略了部分汇总更新字段，请核对周数据最新汇总")
-        journal["summary_updated"] = journal.get("summary_updated", 0) + len(batch)
-        checkpoint()
-    return {"updated": len(updates), "matched": matched,
-            "unmatched": sum(1 for key in by_name if key in canonical and len(week_names.get(key, {})) != 1)}
+BEIJING = timezone(timedelta(hours=8))
+
+
+def collection_time(value):
+    try:
+        if isinstance(value, str):
+            parsed = datetime.fromisoformat(value)
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=BEIJING)
+        if type(value) in (int, float):
+            return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def same_cell(field, actual, intended):
+    if field == "采集日期":
+        expected_time = collection_time(intended)
+        return expected_time is not None and collection_time(actual) == expected_time
+    return not isinstance(actual, bool) and actual == intended
 
 
 def sync_rows(base, table, ready, job, journal, checkpoint):
@@ -200,12 +165,17 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
         raise ValueError("统计区间、数据来源或采集日期的字段类型发生变化")
     if any(schema[name]["type"] != "lookup" for name in ("运营", "省区", "服务商")):
         raise ValueError("周表查找引用类型异常")
-    existing = {}
     projection = sorted((inputs | {ID, "统计区间", "数据来源", "采集日期"}))
-    for record, old in base.records(table, projection):
-        if old.get("统计区间") != period or not old.get(ID) or old[ID] in existing:
-            raise ValueError("目标表年份、区间、商家主键或唯一性异常")
-        existing[old[ID]] = (record, old)
+
+    def read_rows():
+        rows = {}
+        for record, fields in base.records(table, projection):
+            if fields.get("统计区间") != period or not fields.get(ID) or fields[ID] in rows:
+                raise ValueError("目标表年份、区间、商家主键或唯一性异常")
+            rows[fields[ID]] = (record, fields)
+        return rows
+
+    existing = read_rows()
     if not existing and not journal.get("created"):
         raise ValueError("已有空周表无法核对年份，请先在表中确认完整统计区间")
     operator = schema["运营"]
@@ -221,7 +191,7 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
                     if operator.get(key) is not None}
         base.call("field-update", "--table-id", table, "--field-id", operator["id"], "--yes", "--i-have-read-guide",
                   body={**writable, "select": month})
-    creates, updates = [], {}
+    creates, updates, expected = [], {}, {}
     for merchant, row in ready.items():
         record, old = existing.get(merchant, (None, {}))
         source = old.get("数据来源") or ""
@@ -229,10 +199,12 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
             raise ValueError("数据来源字段类型异常")
         values = {key: cell(value, schema[key]) for key, value in row.items() if value not in (None, "")}
         values.update({"统计区间": period, "数据来源": source if "林客" in source.split("+") else "+".join(filter(None, [source, "林客"]))})
-        if not str(old.get("采集日期", "")).startswith(job["collected"]):
-            values["采集日期"] = job["collected"] + "T00:00:00+08:00"
+        timestamp = collection_time(old.get("采集日期"))
+        values["采集日期"] = (old["采集日期"] if timestamp and timestamp.astimezone(BEIJING).date().isoformat() == job["collected"]
+                            else job["collected"] + "T00:00:00+08:00")
+        expected[merchant] = values
         if record:
-            delta = {key: value for key, value in values.items() if old.get(key) != value}
+            delta = {key: value for key, value in values.items() if not same_cell(key, old.get(key), value)}
             if delta:
                 updates[record] = delta
         else:
@@ -247,14 +219,14 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
         checkpoint()
     for offset in range(0, len(creates), 200):
         batch = creates[offset:offset + 200]
-        journal["pending"] = [row[ID] for row in batch]
+        journal["pending"].extend(row[ID] for row in batch)
         checkpoint()
         ack = base.call("record-batch-create", "--table-id", table, body={"create_records": batch})
-        if len(ack.get("record_id_list", [])) != len(batch) or ack.get("ignored_fields"):
+        ids = ack.get("record_id_list")
+        if (not isinstance(ids, list) or len(ids) != len(batch)
+                or any(not isinstance(record, str) or not record for record in ids)
+                or len(set(ids)) != len(ids) or ack.get("ignored_fields")):
             raise ValueError("新增回执数量或字段异常，请先核对周表")
-        journal["pending"] = []
-        journal["added"] = journal.get("added", 0) + len(batch)
-        checkpoint()
     keys = list(updates)
     for offset in range(0, len(keys), 200):
         batch = {key: updates[key] for key in keys[offset:offset + 200]}
@@ -262,5 +234,17 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
         if ack.get("ignored_fields"):
             raise ValueError("飞书忽略了部分更新字段，请核对周表")
         journal["updated"] = journal.get("updated", 0) + len(batch)
+        checkpoint()
+    actual = read_rows() if creates or updates else existing
+    for merchant, intended in expected.items():
+        if merchant not in actual:
+            raise ValueError(f"周表回读缺少商家 {merchant}")
+        fields = actual[merchant][1]
+        for key, value in intended.items():
+            if not same_cell(key, fields.get(key), value):
+                raise ValueError(f"周表回读不一致：商家 {merchant}「{key}」")
+    if journal["pending"]:
+        journal["added"] += len(journal["pending"])
+        journal["pending"] = []
         checkpoint()
     return {"added": len(creates), "updated": len(updates)}

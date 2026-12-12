@@ -197,9 +197,18 @@ export async function downloadAccount(browser, account, job, directory, received
 const digest = async path => createHash('sha256').update(await readFile(path)).digest('hex');
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
 
+function publicationWindow() {
+  const day = new Date(`${today()}T00:00:00Z`);
+  const daysSinceFriday = (day.getUTCDay() + 2) % 7;
+  day.setUTCDate(day.getUTCDate() - daysSinceFriday - 1);
+  const end = day.toISOString().slice(0, 10);
+  day.setUTCDate(day.getUTCDate() - 6);
+  return { start: day.toISOString().slice(0, 10), end };
+}
+
 export class WeeklyReports {
-  constructor(accounts, browser, storage, stateDir) {
-    Object.assign(this, { accounts, browser, storage, stateDir });
+  constructor(accounts, browser, storage, stateDir, { collect = downloadAccount } = {}) {
+    Object.assign(this, { accounts, browser, storage, stateDir, collect });
     this.busy = false;
   }
 
@@ -214,7 +223,9 @@ export class WeeklyReports {
     const job = await this.storage.read(batchId ? `weekly-batch:${assertAccountId(batchId)}` : 'weekly-last');
     if (!job) return null;
     const { files, start, end, id, accounts, result, root, base } = job;
-    return { files, start, end, id, accounts, result, root, base };
+    const window = publicationWindow();
+    const eligible = start === window.start && end === window.end;
+    return { files, start, end, id, accounts, result, root, base, publicationWindow: { ...window, eligible } };
   }
 
   async history() {
@@ -255,7 +266,7 @@ export class WeeklyReports {
         const controller = new AbortController();
         this.exportController = controller;
         try {
-          const result = await downloadAccount(this.browser, account, job, directory, raw => Object.assign(entry, raw), controller.signal);
+          const result = await this.collect(this.browser, account, job, directory, raw => Object.assign(entry, raw), controller.signal);
           await worker({ mode: 'inspect', ...result }, null, 120_000);
           entry.hash = await digest(result.file);
         } catch (error) {
@@ -293,7 +304,14 @@ export class WeeklyReports {
       const key = createHash('sha256').update(`${job.base}/${job.start}/${job.end}`).digest('hex');
       const journal = join(this.stateDir, `${key}.json`);
       await mkdir(dirname(journal), { recursive: true });
-      job.result = await worker({ ...job, files, journal, confirmedMissing, mode: 'sync' }, null, 1_800_000);
+      job.result = { conflicts: [], unique: 0, added: 0, updated: 0, ...job.result,
+        error: undefined, detailSync: { status: 'recoverable' } };
+      await this.save(job);
+      try {
+        job.result = await worker({ ...job, files, journal, confirmedMissing, mode: 'sync' }, null, 1_800_000);
+      } catch (error) {
+        job.result.error = error.message;
+      }
     }
     await this.save(job);
     return this.latest();

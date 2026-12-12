@@ -1,0 +1,64 @@
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+
+if (process.argv[2] === 'base') {
+  assert.equal(process.argv[3].startsWith('+'), true);
+  const command = process.argv[3].slice(1);
+  const flag = name => process.argv[process.argv.indexOf(name) + 1];
+  assert.equal(flag('--base-token'), 'SyntheticWeeklyBase12345');
+  const table = process.argv.includes('--table-id') ? flag('--table-id') : null;
+  const body = process.argv.includes('--json') ? JSON.parse(fs.readFileSync(flag('--json').slice(1), 'utf8')) : null;
+  const path = process.env.WEEKLY_TEST_FEISHU;
+  const state = JSON.parse(fs.readFileSync(path, 'utf8'));
+  state.requests.push({ command, table, body });
+  const rows = state.rows[table];
+  let data;
+  switch (command) {
+    case 'base-block-list':
+      data = { blocks: state.blocks };
+      break;
+    case 'table-copy':
+      assert.equal(flag('--range'), 'schema');
+      state.blocks.push({ id: 'new-week', name: flag('--name'), type: 'table' });
+      state.rows['new-week'] = {};
+      state.fields['new-week'] = state.fields[table];
+      data = { table_id: 'new-week' };
+      break;
+    case 'base-block-move':
+      state.blocks.find(block => block.id === flag('--block-id')).parent_id = flag('--parent-id');
+      data = {};
+      break;
+    case 'field-list':
+      data = { fields: state.fields[table] };
+      break;
+    case 'record-list': {
+      const fields = process.argv.flatMap((value, index) => value === '--field-id' ? [process.argv[index + 1]] : []);
+      const visible = table === 'new-week' && state.hideCreated ? {} : rows;
+      data = { fields, record_id_list: Object.keys(visible), has_more: false,
+        data: Object.values(visible).map(row => fields.map(field =>
+          field === '采集日期' && row[field] ? Date.parse(row[field]) : row[field] ?? null)) };
+      break;
+    }
+    case 'record-batch-update':
+      for (const [record, fields] of Object.entries(body.update_records)) {
+        assert.ok(rows[record]);
+        const written = { ...fields };
+        if (state.ignoreGmv) delete written.支付GMV;
+        Object.assign(rows[record], written);
+      }
+      data = {};
+      break;
+    case 'record-batch-create':
+      data = { record_id_list: body.create_records.map(fields => {
+        const record = `rec${Object.keys(rows).length + 1}`;
+        assert.ok(!rows[record]);
+        rows[record] = fields;
+        return record;
+      }) };
+      break;
+    default:
+      assert.fail(`No synthetic response for ${command}`);
+  }
+  fs.writeFileSync(path, JSON.stringify(state));
+  console.log(state.loseCreateAck && command === 'record-batch-create' ? '' : JSON.stringify({ ok: true, data }));
+}

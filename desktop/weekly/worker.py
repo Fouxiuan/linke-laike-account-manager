@@ -159,11 +159,13 @@ def process(job):
         journal.update(job=job["id"], added=0, updated=0)
     exports = {item["id"]: read_export(item["file"], item["count"]) for item in job["files"]}
     ready, conflicts = merge_exports(exports, job["choices"])
-    totals = {"conflicts": conflicts, "unique": len(ready) + len(conflicts), "added": 0, "updated": 0}
+    totals = {"conflicts": conflicts, "unique": len(ready) + len(conflicts), "added": 0, "updated": 0,
+              "detailSync": {"status": "not-synced"}}
     if ready:
         try:
-            sync(Base(job["base"]), ready, job, journal, lambda: save(journal_path, journal))
+            totals["detailSync"] = sync(Base(job["base"]), ready, job, journal, lambda: save(journal_path, journal))
         except Exception as error:
+            totals["detailSync"] = {"status": "recoverable"}
             totals["error"] = str(error) if isinstance(error, ValueError) else "飞书同步未完成，请核对回执后恢复"
     totals.update(added=journal.get("added", 0), updated=journal.get("updated", 0))
     return totals

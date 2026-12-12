@@ -56,11 +56,15 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
         try { setJob(await api.reportBatch({ id })); setChoices({}); } catch (error) { setError(error.message); }
       }} options={history.map(item => ({ value: item.id, label: `${item.start} 至 ${item.end} · ${item.id.slice(0, 8)}` }))} />}
       {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
+        <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
+          {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
         {job.accounts.map(account => {
           const file = job.files.find(item => item.id === account.id);
           return <p key={account.id}>{account.displayName} · {file?.count != null ? `${file.count} 家` : '尚无已核验原件'} {file?.error} {file?.file}</p>;
         })}
         {job.result && <p>合并 {job.result.unique} 家，待处理冲突 {job.result.conflicts.length} 家，飞书新增 {job.result.added} 行，更新 {job.result.updated} 行。</p>}
+        <p>明细同步 · {job.result?.detailSync?.status === 'verified' ? '已回读核验' :
+          job.result?.detailSync?.status === 'recoverable' ? '待恢复' : '尚未回读核验'}</p>
         {job.result?.error && <Alert type="error" message={job.result.error} />}
         {job.result?.conflicts.map(row => <fieldset key={row.merchant}><legend>商家 {row.merchant}</legend>
           {Object.entries(row.sources).map(([id, fields]) => <p key={id}>{label(id)} · {Object.entries(fields).map(([field, value]) => `${field} ${value ?? '空'}`).join('，')}</p>)}
