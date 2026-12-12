@@ -1,0 +1,6 @@
+.local/
+__pycache__/
+/node_modules/
+/desktop/renderer-dist/
+/.learnings/
+/1127-1203周数据-待核对门店.csv

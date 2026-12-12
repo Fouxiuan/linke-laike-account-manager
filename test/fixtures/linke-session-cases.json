@@ -1,0 +1,34 @@
+{
+  "authenticated": {
+    "page": { "origin": "https://www.life-partner.cn", "pathname": "/vmok/" },
+    "cookies": [
+      { "name": "session", "value": "redacted-auth-cookie", "domain": ".life-partner.cn", "path": "/", "secure": true, "httpOnly": true }
+    ],
+    "response": { "httpOk": true, "status": 200, "body": { "message": "success", "data": { "user_id_str": "fixture-user" } } },
+    "expectedStatus": "ready"
+  },
+  "anonymous": {
+    "page": { "origin": "https://www.life-partner.cn", "pathname": "/vmok/" },
+    "cookies": [
+      { "name": "session", "value": "redacted-anonymous-cookie", "domain": ".life-partner.cn", "path": "/", "secure": true, "httpOnly": true }
+    ],
+    "response": { "httpOk": true, "status": 200, "body": { "message": "error", "data": { "user_id": 0 } } },
+    "expectedStatus": "login_required"
+  },
+  "loginPage": {
+    "page": { "origin": "https://www.life-partner.cn", "pathname": "/login" },
+    "cookies": [
+      { "name": "session", "value": "redacted-login-cookie", "domain": ".life-partner.cn", "path": "/", "secure": true, "httpOnly": true }
+    ],
+    "response": { "httpOk": true, "status": 200, "body": { "message": "success", "data": { "user_id_str": "must-not-be-used" } } },
+    "expectedStatus": "login_required"
+  },
+  "cookieOnly": {
+    "page": { "origin": "https://www.life-partner.cn", "pathname": "/vmok/" },
+    "cookies": [
+      { "name": "session", "value": "redacted-cookie-only", "domain": ".life-partner.cn", "path": "/", "secure": true, "httpOnly": true }
+    ],
+    "response": { "httpOk": false, "status": 401, "body": { "message": "unauthorized", "data": {} } },
+    "expectedStatus": "login_required"
+  }
+}

@@ -1,0 +1,17 @@
+:root { color: #1f2937; background: #f5f7fa; font-family: "Microsoft YaHei", system-ui, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 760px; background: #f5f7fa; }
+button, input { font: inherit; }
+.weekly-running { position: fixed; z-index: 1100; inset: 0 0 auto; height: 76px; background: #fff; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; }
+.app-shell { min-height: 100vh; }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 24px; min-height: 78px; padding: 14px max(32px, calc((100vw - 1180px) / 2)); background: #fff; border-bottom: 1px solid #e6eaf0; }
+.topbar h3.ant-typography { margin: 0 0 2px; }
+.workspace { width: min(1180px, calc(100% - 48px)); margin: 28px auto; display: grid; gap: 20px; }
+.account-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 18px; }
+.account-card { min-height: 190px; }
+.account-card .ant-card-head-title { font-weight: 600; }
+.card-actions { margin-top: 22px; }
+.card-progress { margin-top: 12px; min-height: 22px; }
+.loading { display: grid; min-height: 260px; place-items: center; }
+.ant-empty { background: #fff; padding: 52px 24px; border-radius: 8px; }
+@media (max-width: 820px) { body { min-width: 0; } .topbar { align-items: flex-start; flex-direction: column; padding: 18px 20px; } .workspace { width: calc(100% - 32px); margin: 18px auto; } }
