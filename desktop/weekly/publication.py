@@ -111,18 +111,26 @@ def field_identity(field):
     return field.get("id"), field.get("type")
 
 
-def summary_preflight(base, state, *, allow_missing=False):
+def summary_preflight(base, state, *, allow_missing=False, recover_field=False):
     scope = state["scope"]
     if summary_targets(base, scope["detailTable"]) != (scope["masterTable"], scope["summaryTable"]):
         raise ValueError("门店主表或汇总表已改变，请核对飞书")
-    schema = field_schema(base, scope["summaryTable"])
+    fields = base.call("field-list", "--table-id", scope["summaryTable"])["fields"]
+    candidate = None
     for name in MANAGED:
         expected = state["managedSchema"][name]
-        actual = schema.get(name)
-        if expected is None and actual is None and allow_missing and name in (PERIOD, STATUS):
+        matches = [field for field in fields if field["name"] == name]
+        actual = matches[0] if len(matches) == 1 else None
+        if (recover_field and allow_missing and expected is None and state.get("creatingField") == name
+                and name in (PERIOD, STATUS) and actual and actual.get("id") and actual.get("type") == "text"):
+            candidate = actual
             continue
+        if expected is None and actual is None and allow_missing and name in (PERIOD, STATUS):
+            if not matches:
+                continue
         if not expected or not actual or not expected.get("id") or field_identity(actual) != field_identity(expected):
             raise ValueError(f"汇总字段「{name}」的 ID 或类型已改变，请核对飞书")
+    return candidate
 
 
 def verify_summary(base, state):
@@ -136,7 +144,11 @@ def verify_summary(base, state):
 def write_summary(base, state, checkpoint):
     table = state["scope"]["summaryTable"]
     schema = state["managedSchema"]
-    summary_preflight(base, state, allow_missing=True)
+    field = summary_preflight(base, state, allow_missing=True, recover_field=True)
+    if field:
+        schema[field["name"]] = field
+        state.pop("creatingField")
+        checkpoint()
     for name in (PERIOD, STATUS):
         if schema[name] is not None:
             continue
@@ -144,7 +156,7 @@ def write_summary(base, state, checkpoint):
         state["creatingField"] = name
         checkpoint(f"汇总字段「{name}」", [name] if pending else [])
         base.call("field-create", "--table-id", table, body={"name": name, "type": "text"})
-        field = field_schema(base, table).get(name)
+        field = summary_preflight(base, state, allow_missing=True, recover_field=True)
         if not field or not field.get("id") or field.get("type") != "text":
             raise ValueError(f"汇总字段「{name}」创建回执不确定，请核对飞书")
         schema[name] = field
