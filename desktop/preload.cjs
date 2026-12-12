@@ -19,6 +19,10 @@ contextBridge.exposeInMainWorld('accounts', {
   report: invoke('weekly:run'),
   takeOver: () => ipcRenderer.invoke('weekly:take-over'),
   resumeReport: invoke('weekly:resume'),
+  reportRoster: invoke('weekly:roster'),
+  configureReportRoster: invoke('weekly:configure-roster'),
+  reviseReportRoster: invoke('weekly:revise-roster'),
+  confirmReportZero: invoke('weekly:confirm-zero'),
   subscribeProgress(listener) {
     if (typeof listener !== 'function') throw new TypeError('progress listener must be a function');
     const handler = (_event, progress) => listener(progress);

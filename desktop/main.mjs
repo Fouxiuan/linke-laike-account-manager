@@ -136,6 +136,10 @@ function installIpc() {
   expose('weekly:run', payload => reports.run(payload, dataRoot));
   expose('weekly:take-over', () => reports.takeOver(), { noPayload: true });
   expose('weekly:resume', payload => reports.resume(payload));
+  expose('weekly:roster', payload => reports.getRoster(payload));
+  expose('weekly:configure-roster', payload => reports.configureRoster(payload));
+  expose('weekly:revise-roster', payload => reports.reviseRoster(payload));
+  expose('weekly:confirm-zero', payload => reports.confirmZero(payload));
 }
 
 function rendererUrl() {

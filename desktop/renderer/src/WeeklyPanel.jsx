@@ -2,6 +2,14 @@ import { useEffect, useState } from 'react';
 import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Space } from 'antd';
 
 const api = window.accounts;
+const rosterStatus = {
+  reported: '已核验原件',
+  omitted: '缺报 · 本批漏选',
+  'login-unavailable': '缺报 · 登录不可用',
+  'raw-invalid': '缺报 · 原件未通过核验',
+  'zero-unconfirmed': '缺报 · 页面和原件均为零家，待人工确认',
+};
+
 export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOver }) {
   const [ids, setIds] = useState([]);
   const [start, setStart] = useState('');
@@ -13,13 +21,30 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
   const [choices, setChoices] = useState({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [roster, setRoster] = useState(null);
+  const [rosterIds, setRosterIds] = useState([]);
+  const [weekIds, setWeekIds] = useState([]);
+  const [rosterBusy, setRosterBusy] = useState(false);
   useEffect(() => {
     if (open) api.lastReport().then(last => {
       setJob(last);
+      setRoster(null);
       if (last) { setRoot(last.root); setBase(last.base); }
     }).catch(error => setError(error.message));
     if (open) api.reportHistory().then(setHistory).catch(error => setError(error.message));
   }, [open]);
+  async function loadRoster() {
+    const next = await api.reportRoster({ base, ...(start && end ? { start, end } : {}) });
+    setRoster(next);
+    setRosterIds(next.configured?.accounts.map(member => member.id) || []);
+    setWeekIds(next.snapshot?.accounts.map(member => member.id) || []);
+  }
+  async function updateRoster(action) {
+    setRosterBusy(true); setError('');
+    try { await action(); }
+    catch (error) { setError(error.message); }
+    finally { setRosterBusy(false); }
+  }
   async function run(resume, confirmedMissing = false) {
     setBusy(true); setError('');
     try {
@@ -27,6 +52,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       setJob(result); setChoices({});
       if (result.takenOver) onTakeOver(result.takenOver);
       setHistory(await api.reportHistory());
+      if (roster) await loadRoster();
       await refresh();
     } catch (error) {
       setError(error.message);
@@ -34,6 +60,9 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
     } finally { setBusy(false); }
   }
   const label = id => job?.accounts.find(account => account.id === id)?.displayName || id;
+  const rosterOptions = members => [...new Map([
+    ...(members || []), ...accounts.filter(card => card.platform === 'linke'),
+  ].map(({ id, displayName }) => [id, { value: id, label: displayName }])).values()];
   if (busy) return <div role="status" className="weekly-running">
     {error || '正在处理商家周报'}
     <Button onClick={async () => {
@@ -45,22 +74,68 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       <Checkbox.Group disabled={busy} options={accounts.filter(card => card.platform === 'linke' && card.status === 'ready')
         .map(card => ({ value: card.id, label: card.displayName }))} value={ids} onChange={setIds} />
-      <Space><label>起始日 <input type="date" value={start} onChange={event => setStart(event.target.value)} /></label>
-        <label>结束日 <input type="date" min={start} value={end} onChange={event => setEnd(event.target.value)} /></label></Space>
-      <Input aria-label="飞书周数据 Base 链接" placeholder="飞书周数据 Base 链接" value={base} onChange={event => setBase(event.target.value)} />
+      <Space><label>起始日 <input type="date" value={start} disabled={rosterBusy}
+        onChange={event => { setStart(event.target.value); setRoster(null); }} /></label>
+        <label>结束日 <input type="date" min={start} value={end} disabled={rosterBusy}
+          onChange={event => { setEnd(event.target.value); setRoster(null); }} /></label></Space>
+      <Input aria-label="飞书周数据 Base 链接" placeholder="飞书周数据 Base 链接" value={base} disabled={rosterBusy}
+        onChange={event => { setBase(event.target.value); setRoster(null); }} />
+      <Button disabled={!base} loading={rosterBusy} onClick={() => updateRoster(loadRoster)}>查看及配置 Base 应报名单</Button>
+      {roster && <section>
+        <Space wrap>
+          <Select aria-label="Base 应报账号" mode="multiple" style={{ minWidth: 240 }} disabled={rosterBusy}
+            options={rosterOptions(roster.configured?.accounts)} value={rosterIds} onChange={setRosterIds} />
+          <Button disabled={rosterBusy} onClick={() => updateRoster(async () => {
+            await api.configureReportRoster({ base: roster.base, ids: rosterIds });
+            await loadRoster();
+          })}>保存 Base 应报名单</Button>
+        </Space>
+        {roster.configured?.effectiveStart && <p>这版配置自 {roster.configured.effectiveStart} 开始的统计周生效。</p>}
+        <p>{roster.start} 至 {roster.end} · {roster.snapshot ?
+          `已冻结 ${roster.snapshot.accounts.map(member => member.displayName).join('、') || '空名单'}` : '尚无冻结名单'}</p>
+        {roster.snapshot && roster.start === roster.window.start && roster.end === roster.window.end &&
+          <Space wrap>
+            <Select aria-label="本周应报账号" mode="multiple" style={{ minWidth: 240 }} disabled={rosterBusy}
+              options={rosterOptions(roster.snapshot.accounts)} value={weekIds} onChange={setWeekIds} />
+            <Popconfirm title="确认调整本周应报名单并重新核验原件？" onConfirm={() => updateRoster(async () => {
+              await api.reviseReportRoster({ base: roster.base, start: roster.start, end: roster.end,
+                ids: weekIds, version: roster.snapshot.version, confirmed: true });
+              await loadRoster();
+              if (job) setJob(await api.reportBatch({ id: job.id }));
+            })}>
+              <Button disabled={rosterBusy}>调整本周应报名单</Button>
+            </Popconfirm>
+          </Space>}
+      </section>}
       <Space><Button disabled={busy} onClick={async () => { try { setRoot(await api.directory() || ''); } catch (error) { setError(error.message); } }}>选择数据目录</Button>{root}</Space>
-      <Button type="primary" loading={busy} disabled={!ids.length || !root || !base || !start || !end || end < start}
+      <Button type="primary" loading={busy} disabled={rosterBusy || !ids.length || !root || !base || !start || !end || end < start}
         onClick={() => run(false)}>导出全部商家并同步飞书</Button>
       {error && <Alert type="error" message={error} />}
-      {history.length > 1 && <Select aria-label="历史运行批次" value={job?.id} disabled={busy} onChange={async id => {
+      {history.length > 1 && <Select aria-label="历史运行批次" value={job?.id} disabled={rosterBusy} onChange={async id => {
         try { setJob(await api.reportBatch({ id })); setChoices({}); } catch (error) { setError(error.message); }
       }} options={history.map(item => ({ value: item.id, label: `${item.start} 至 ${item.end} · ${item.id.slice(0, 8)}` }))} />}
       {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
         <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
           {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
+        {job.roster && <fieldset><legend>本批应报核验</legend>
+          {!job.roster.accounts.length && <p>该统计周冻结的应报名单为空。</p>}
+          {job.roster.accounts.map(member => <p key={member.id}>
+            {member.displayName} · {rosterStatus[member.status]} {member.reason}
+            {member.status === 'zero-unconfirmed' &&
+              <Popconfirm title={`确认 ${member.displayName} 的这份原件与页面均为零家？`}
+                onConfirm={() => updateRoster(async () => setJob(await api.confirmReportZero({
+                  id: job.id, account: member.id, version: job.roster.version, originalToken: member.originalToken,
+                })))}>
+                <Button disabled={rosterBusy}>确认零家原件</Button>
+              </Popconfirm>}
+          </p>)}
+        </fieldset>}
         {job.accounts.map(account => {
           const file = job.files.find(item => item.id === account.id);
-          return <p key={account.id}>{account.displayName} · {file?.count != null ? `${file.count} 家` : '尚无已核验原件'} {file?.error} {file?.file}</p>;
+          const temporary = job.roster && !job.roster.accounts.some(member => member.id === account.id);
+          return <p key={account.id}>{account.displayName}{temporary && ' · 临时账号，仅参与明细'}
+            {' · '}{file?.count != null ? `${file.count} 家` : '尚无已核验原件'}
+            {' '}{file?.error || job.result?.invalidFiles?.[account.id]} {file?.file}</p>;
         })}
         {job.result && <p>合并 {job.result.unique} 家，待处理冲突 {job.result.conflicts.length} 家，飞书新增 {job.result.added} 行，更新 {job.result.updated} 行。</p>}
         <p>明细同步 · {job.result?.detailSync?.status === 'verified' ? '已回读核验' :
@@ -71,10 +146,10 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
           <Select aria-label={`选择商家 ${row.merchant} 的来源`} placeholder="选择采用的账号" style={{ minWidth: 180 }}
             options={Object.keys(row.sources).map(id => ({ value: id, label: label(id) }))} value={choices[row.merchant]}
             onChange={id => setChoices(previous => ({ ...previous, [row.merchant]: id }))} /></fieldset>)}
-        <Button disabled={busy || !job.files.some(file => file.hash)} onClick={() => run(true)}>从本批原件恢复同步</Button>
+        <Button disabled={rosterBusy || !job.files.some(file => file.hash)} onClick={() => run(true)}>从本批原件恢复同步</Button>
         {job.result?.error?.startsWith('上次新增回执不确定') &&
           <Popconfirm title="已在飞书确认上一批写入结束？应用将重新读取目标表，补传仍缺少的商家。" onConfirm={() => run(true, true)}>
-            <Button disabled={busy}>已核对飞书，补传缺行</Button>
+            <Button disabled={rosterBusy}>已核对飞书，补传缺行</Button>
           </Popconfirm>}
       </section>}
     </Space>

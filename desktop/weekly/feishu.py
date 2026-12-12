@@ -7,7 +7,7 @@ import tempfile
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from workbook import ID, cell
+from workbook import ID, SUMMARY_FIELDS, cell
 
 
 def save(path, data):
@@ -115,15 +115,6 @@ def sync(base, ready, job, journal, checkpoint):
     return {"status": "verified", "table": table, "verifiedRows": len(ready)}
 
 
-SUMMARY_FIELDS = {
-    "商家经营分": "门店经营分", "支付GMV": "支付GMV", "核销GMV": "核销GMV", "退款GMV": "退款GMV",
-    "直播支付GMV": "直播支付GMV", "视频直接支付GMV": "视频直接支付GMV", "服务商预估佣金": "服务商预估佣金",
-    "是否动销": "是否动销", "直播核销GMV": "直播核销GMV", "视频核销GMV": "视频核销GMV",
-    "扫码动销门店数": "扫码动销门店数", "视频种草支付GMV": "视频种草支付GMV", "视频总支付GMV": "视频总支付GMV",
-    "是否参与超值券": "是否参与超值券", "是否配置获客卡专享价": "是否配置获客卡专享价", "核销券数": "核销券数",
-}
-
-
 def normalize_name(name):
     return "".join(char for char in unicodedata.normalize("NFKC", name).casefold().replace("麗", "丽")
                    if not char.isspace() and unicodedata.category(char)[0] not in {"P", "S", "Z", "C"})
@@ -197,7 +188,9 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
         source = old.get("数据来源") or ""
         if not isinstance(source, str):
             raise ValueError("数据来源字段类型异常")
-        values = {key: cell(value, schema[key]) for key, value in row.items() if value not in (None, "")}
+        values = {key: cell(value, schema[key]) for key, value in row.items()
+                  if value not in (None, "") and not (key in SUMMARY_FIELDS and isinstance(value, str)
+                                                     and value.strip() in ("", "-"))}
         values.update({"统计区间": period, "数据来源": source if "林客" in source.split("+") else "+".join(filter(None, [source, "林客"]))})
         timestamp = collection_time(old.get("采集日期"))
         values["采集日期"] = (old["采集日期"] if timestamp and timestamp.astimezone(BEIJING).date().isoformat() == job["collected"]

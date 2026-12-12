@@ -88,7 +88,11 @@ export async function onAccountPage(contents, msg) {
 }
 
 export async function downloadAccount(browser, account, job, directory, received, signal) {
-  const contents = await browser.open(account.id);
+  const verifyLogin = async action => {
+    try { return await action(); }
+    catch { throw Object.assign(new WeeklyError('内置账号身份未能验证，请检查登录状态'), { code: 'WEEKLY_LOGIN_UNAVAILABLE' }); }
+  };
+  const contents = await verifyLogin(() => browser.open(account.id));
   const isolated = contents.session;
   const listingRequests = new Set();
   const merchantRequests = new Set();
@@ -156,7 +160,7 @@ export async function downloadAccount(browser, account, job, directory, received
       if (msg.kind === 'countsReady') return countsReady;
       if (msg.kind === 'resetRecords') { generation++; listingRequests.clear(); listing = null; return true; }
       if (msg.kind === 'records') return listing?.map(row => row.name) ?? null;
-      if (msg.kind === 'verify') { await browser.verify(); return true; }
+      if (msg.kind === 'verify') { await verifyLogin(() => browser.verify()); return true; }
       if (msg.kind === 'arm') {
         const name = msg.filename.endsWith('.xlsx') ? msg.filename : `${msg.filename}.xlsx`;
         if (!/^商家列表[\d_ -]+\.xlsx$/u.test(name) || !Number.isSafeInteger(msg.count) || msg.count < 0) {
@@ -179,7 +183,7 @@ export async function downloadAccount(browser, account, job, directory, received
           file = await Promise.race([saved, new Promise(resolve => { timer = setTimeout(() => resolve(null), 90_000); })]);
         } finally { clearTimeout(timer); }
         if (!file) throw new WeeklyError(`下载未完成或文件名不符，请核对 ${arm.name}`);
-        await browser.verify();
+        await verifyLogin(() => browser.verify());
         return file;
       }
       return onAccountPage(contents, msg);
@@ -195,6 +199,11 @@ export async function downloadAccount(browser, account, job, directory, received
 }
 
 const digest = async path => createHash('sha256').update(await readFile(path)).digest('hex');
+async function originalMatches(file) {
+  try { return (await stat(file.file)).isFile() && await digest(file.file) === file.hash; }
+  catch { return false; }
+}
+
 const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
 
 function publicationWindow() {
@@ -205,6 +214,14 @@ function publicationWindow() {
   day.setUTCDate(day.getUTCDate() - 6);
   return { start: day.toISOString().slice(0, 10), end };
 }
+
+function completeWeek(start, end, window = publicationWindow()) {
+  return end <= window.end && new Date(start).getUTCDay() === 5 &&
+    Date.parse(end) - Date.parse(start) === 6 * 86_400_000;
+}
+
+const rosterKey = base => `weekly-roster:${base}`;
+const snapshotKey = ({ base, start, end }) => `weekly-roster:${base}:${start}:${end}`;
 
 export class WeeklyReports {
   constructor(accounts, browser, storage, stateDir, { collect = downloadAccount } = {}) {
@@ -225,7 +242,117 @@ export class WeeklyReports {
     const { files, start, end, id, accounts, result, root, base } = job;
     const window = publicationWindow();
     const eligible = start === window.start && end === window.end;
-    return { files, start, end, id, accounts, result, root, base, publicationWindow: { ...window, eligible } };
+    const roster = await this.batchRoster(job);
+    return { files, start, end, id, accounts, result, root, base, roster, publicationWindow: { ...window, eligible } };
+  }
+
+  async rosterAccounts(ids, previous = []) {
+    if (!Array.isArray(ids)) throw new WeeklyError('请选择应报林客账号');
+    const cards = await this.accounts.list();
+    return [...new Set(ids.map(assertAccountId))].map(id => {
+      const card = cards.find(item => item.id === id) || previous.find(item => item.id === id);
+      if (!card || (card.platform && card.platform !== 'linke')) throw new WeeklyError('应报名单只能包含林客账号');
+      return { id, displayName: card.displayName };
+    });
+  }
+
+  async getRoster({ base: input, start, end }) {
+    return this.locked(async () => {
+      const base = baseId(input);
+      const window = publicationWindow();
+      if (start == null && end == null) ({ start, end } = window);
+      period(start, end);
+      const revisions = await this.storage.read(rosterKey(base)) || [];
+      const snapshot = await this.storage.read(snapshotKey({ base, start, end })) || null;
+      return { base, start, end, window, configured: revisions.at(-1) || null, snapshot };
+    });
+  }
+
+  async configureRoster({ base: input, ids }) {
+    return this.locked(async () => {
+      const base = baseId(input);
+      const revisions = await this.storage.read(rosterKey(base)) || [];
+      const accounts = await this.rosterAccounts(ids, revisions.at(-1)?.accounts);
+      const { end } = publicationWindow();
+      const effectiveStart = revisions.length ? new Date(Date.parse(end) + 86_400_000).toISOString().slice(0, 10) : null;
+      const revision = { version: randomUUID(), effectiveStart, accounts };
+      await this.storage.write(rosterKey(base), [...revisions.filter(item => item.effectiveStart !== effectiveStart), revision]);
+      return revision;
+    });
+  }
+
+  async freezeRoster(job) {
+    const key = snapshotKey(job);
+    const existing = await this.storage.read(key);
+    if (existing) return existing;
+    const revisions = await this.storage.read(rosterKey(job.base)) || [];
+    const configured = revisions.findLast(item => item.effectiveStart === null || item.effectiveStart <= job.start);
+    const snapshot = { version: randomUUID(), configuredVersion: configured?.version ?? null,
+      frozenAt: new Date().toISOString(), accounts: configured?.accounts || [] };
+    await this.storage.write(key, snapshot);
+    return snapshot;
+  }
+
+  async reviseRoster({ base: input, start, end, ids, version, confirmed }) {
+    return this.locked(async () => {
+      if (confirmed !== true) throw new WeeklyError('请确认调整本周应报名单');
+      const base = baseId(input);
+      const window = publicationWindow();
+      if (start !== window.start || end !== window.end) throw new WeeklyError('只能调整本周已结束的统计周名单');
+      const key = snapshotKey({ base, start, end });
+      const snapshot = await this.storage.read(key);
+      if (!snapshot || snapshot.version !== version) throw new WeeklyError('应报名单已改变，请刷新');
+      const accounts = await this.rosterAccounts(ids, snapshot.accounts);
+      if (accounts.length === snapshot.accounts.length &&
+          accounts.every(member => snapshot.accounts.some(item => item.id === member.id))) return snapshot;
+      const revised = { ...snapshot, accounts, version: randomUUID(), revisedAt: new Date().toISOString() };
+      await this.storage.write(key, revised);
+      return revised;
+    });
+  }
+
+  async batchRoster(job) {
+    const snapshot = await this.storage.read(snapshotKey(job));
+    if (!snapshot) return null;
+    const cards = await this.accounts.list();
+    const accounts = await Promise.all(snapshot.accounts.map(async member => {
+      const card = cards.find(item => item.id === member.id);
+      const file = job.files.find(item => item.id === member.id);
+      const selected = job.accounts.some(item => item.id === member.id);
+      if (job.rosterVersion && file?.collectedAt && file.hash && !file.error && file.summaryError === null) {
+        if (!await originalMatches(file)) return { ...member, status: 'raw-invalid', reason: '导出原件已变更或无法读取' };
+        if (file.count > 0) return { ...member, status: 'reported' };
+        const originalToken = createHash('sha256').update(JSON.stringify(
+          [job.base, job.start, job.end, job.id, file.id, file.file, file.hash, file.collectedAt],
+        )).digest('hex');
+        return { ...member, status: file.zeroConfirmation === originalToken ? 'reported' : 'zero-unconfirmed', originalToken };
+      }
+      if (file?.failure === 'login-unavailable' || (!file && card?.status !== 'ready')) {
+        return { ...member, status: 'login-unavailable', reason: file?.error };
+      }
+      if (!selected) return { ...member, status: 'omitted' };
+      return { ...member, status: 'raw-invalid', reason: file?.error || file?.summaryError || '没有已核验的原件' };
+    }));
+    return { ...snapshot, accounts };
+  }
+
+  async confirmZero({ id, account, version, originalToken }) {
+    return this.locked(async () => {
+      const batchId = assertAccountId(id);
+      const accountId = assertAccountId(account);
+      const job = await this.storage.read(`weekly-batch:${batchId}`);
+      if (!job || job.id !== batchId) throw new WeeklyError('批次已改变，请刷新');
+      const roster = await this.batchRoster(job);
+      if (!roster || roster.version !== version) throw new WeeklyError('应报名单已改变，请刷新');
+      const member = roster.accounts.find(item => item.id === accountId);
+      if (!member?.originalToken || member.originalToken !== originalToken) {
+        throw new WeeklyError('零家原件未通过核验或已改变，请刷新');
+      }
+      job.files.find(item => item.id === accountId).zeroConfirmation = originalToken;
+      if ((await this.storage.read('weekly-last'))?.id === batchId) await this.save(job);
+      else await this.storage.write(`weekly-batch:${batchId}`, job);
+      return this.latest(batchId);
+    });
   }
 
   async history() {
@@ -251,14 +378,15 @@ export class WeeklyReports {
       const ids = [...new Set(input.ids.map(assertAccountId))];
       const cards = await this.accounts.list();
       const accounts = ids.map(id => cards.find(card => card.id === id));
-      if (!root || !accounts.length || accounts.some(card => card?.platform !== 'linke' || card.status !== 'ready')) {
+      if (!root || !accounts.length || accounts.some(card => card?.platform !== 'linke')) {
         throw new WeeklyError('请选择数据目录和可访问的林客账号');
       }
       const job = { id: randomUUID(), base, start, end, collected: today(), root,
         accounts: accounts.map(({ id, displayName }) => ({ id, displayName })), files: [], choices: {} };
+      if (completeWeek(start, end)) job.rosterVersion = (await this.freezeRoster(job)).version;
       await this.save(job);
       const history = await this.history();
-      await this.storage.write('weekly-history', [{ id: job.id, start, end, collected: job.collected }, ...history]);
+      await this.storage.write('weekly-history', [{ id: job.id, base, start, end, collected: job.collected }, ...history]);
       for (const account of accounts) {
         const directory = join(root, '林客', account.id, range, job.id);
         const entry = { id: account.id };
@@ -266,10 +394,16 @@ export class WeeklyReports {
         const controller = new AbortController();
         this.exportController = controller;
         try {
-          const result = await this.collect(this.browser, account, job, directory, raw => Object.assign(entry, raw), controller.signal);
-          await worker({ mode: 'inspect', ...result }, null, 120_000);
-          entry.hash = await digest(result.file);
+          if (account.status !== 'ready') {
+            throw Object.assign(new WeeklyError('账号需要重新登录'), { code: 'WEEKLY_LOGIN_UNAVAILABLE' });
+          }
+          const result = await this.collect(this.browser, account, job, directory, raw => {
+            Object.assign(entry, raw, { collectedAt: new Date().toISOString() });
+          }, controller.signal);
+          const inspected = await worker({ mode: 'inspect', ...result, strictSummary: Boolean(job.rosterVersion) }, null, 120_000);
+          Object.assign(entry, result, inspected, { collectedAt: entry.collectedAt || new Date().toISOString() });
         } catch (error) {
+          if (error.code === 'WEEKLY_LOGIN_UNAVAILABLE') entry.failure = 'login-unavailable';
           entry.error = error instanceof WeeklyError ? error.message : '内置账号身份或页面未能验证，请检查登录状态';
         } finally {
           this.exportController = null;
@@ -297,9 +431,6 @@ export class WeeklyReports {
 
   async upload(job, confirmedMissing = false) {
     const files = job.files.filter(item => item.hash && !item.error);
-    for (const item of files) {
-      if (!(await stat(item.file)).isFile() || await digest(item.file) !== item.hash) throw new WeeklyError('导出原件已变更');
-    }
     if (files.length) {
       const key = createHash('sha256').update(`${job.base}/${job.start}/${job.end}`).digest('hex');
       const journal = join(this.stateDir, `${key}.json`);

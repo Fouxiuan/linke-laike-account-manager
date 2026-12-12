@@ -1,10 +1,18 @@
 import re
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from openpyxl import load_workbook
 
 
 ID = "商家ID"
+SUMMARY_FIELDS = {
+    "商家经营分": "门店经营分", "支付GMV": "支付GMV", "核销GMV": "核销GMV", "退款GMV": "退款GMV",
+    "直播支付GMV": "直播支付GMV", "视频直接支付GMV": "视频直接支付GMV", "服务商预估佣金": "服务商预估佣金",
+    "是否动销": "是否动销", "直播核销GMV": "直播核销GMV", "视频核销GMV": "视频核销GMV",
+    "扫码动销门店数": "扫码动销门店数", "视频种草支付GMV": "视频种草支付GMV", "视频总支付GMV": "视频总支付GMV",
+    "是否参与超值券": "是否参与超值券", "是否配置获客卡专享价": "是否配置获客卡专享价", "核销券数": "核销券数",
+}
+
 FIELDS = {
     ID, "商家名称", "商家经营分", "支付GMV", "核销GMV", "退款GMV", "视频直接支付GMV",
     "直播支付GMV", "总预估佣金", "服务商预估佣金", "行业", "合作模式", "达人总预估佣金",
@@ -16,7 +24,9 @@ FIELDS = {
 }
 
 
-def read_export(path, expected):
+def read_export(path, expected, *, summary=False, verify_metrics=False):
+    if type(expected) is not int or expected < 0:
+        raise ValueError("页面商家数无效")
     book = load_workbook(path, read_only=True, data_only=False)
     try:
         if len(book.worksheets) != 1:
@@ -27,6 +37,9 @@ def read_export(path, expected):
         header = [str(value or "").strip() for value in next(source, ())]
         if len(header) != len(set(header)) or not {ID, "商家名称"}.issubset(header):
             raise ValueError("商家表头缺失或重复")
+        missing = SUMMARY_FIELDS.keys() - set(header) if summary else set()
+        if missing:
+            raise ValueError("汇总指标列缺失：" + "、".join(sorted(missing)))
         records = {}
         for number, values in enumerate(source, 2):
             if all(value is None for value in values):
@@ -39,6 +52,21 @@ def read_export(path, expected):
                 raise ValueError(f"第 {number} 行商家 ID 重复")
             if any(isinstance(value, str) and value.startswith("=") for value in row.values()):
                 raise ValueError(f"第 {number} 行含公式，无法确认原值")
+            if summary or verify_metrics:
+                for name in SUMMARY_FIELDS.keys() & row.keys():
+                    value = row[name]
+                    if value is None or (isinstance(value, str) and value.strip() in ("", "-")):
+                        continue
+                    if name.startswith("是否"):
+                        valid = isinstance(value, (str, bool, int)) and not str(value).startswith("#")
+                    else:
+                        try:
+                            amount = Decimal(str(value).strip().replace(",", ""))
+                            valid = amount.is_finite() and Decimal(str(float(amount))) == amount
+                        except InvalidOperation:
+                            valid = False
+                    if not valid:
+                        raise ValueError(f"第 {number} 行 {name} 指标无法解析")
             records[merchant] = row
         if len(records) != expected:
             raise ValueError(f"页面 {expected} 家，原件 {len(records)} 行")

@@ -1,4 +1,6 @@
 import asyncio
+from hashlib import sha256
+from io import BytesIO
 import json
 import sys
 from pathlib import Path
@@ -152,12 +154,31 @@ def process(job):
     if job["mode"] == "export":
         return asyncio.run(export(job))
     if job["mode"] == "inspect":
-        return {"count": len(read_export(job["file"], job["count"]))}
+        original = Path(job["file"]).read_bytes()
+        count = len(read_export(BytesIO(original), job["count"], verify_metrics=job.get("strictSummary", False)))
+        result = {"count": count, "hash": sha256(original).hexdigest()}
+        if job.get("strictSummary"):
+            try:
+                read_export(BytesIO(original), count, summary=True)
+                result["summaryError"] = None
+            except ValueError as error:
+                result["summaryError"] = str(error)[:220]
+        return result
     journal_path = Path(job["journal"])
     journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
     if journal.get("job") != job["id"]:
         journal.update(job=job["id"], added=0, updated=0)
-    exports = {item["id"]: read_export(item["file"], item["count"]) for item in job["files"]}
+    exports, invalid = {}, {}
+    for item in job["files"]:
+        try:
+            original = Path(item["file"]).read_bytes()
+            if sha256(original).hexdigest() != item["hash"]:
+                raise ValueError("导出原件已变更")
+            exports[item["id"]] = read_export(BytesIO(original), item["count"])
+        except ValueError as error:
+            invalid[item["id"]] = str(error)[:220]
+        except Exception:
+            invalid[item["id"]] = "无法读取导出原件"
     ready, conflicts = merge_exports(exports, job["choices"])
     totals = {"conflicts": conflicts, "unique": len(ready) + len(conflicts), "added": 0, "updated": 0,
               "detailSync": {"status": "not-synced"}}
@@ -167,6 +188,10 @@ def process(job):
         except Exception as error:
             totals["detailSync"] = {"status": "recoverable"}
             totals["error"] = str(error) if isinstance(error, ValueError) else "飞书同步未完成，请核对回执后恢复"
+    if invalid:
+        totals["invalidFiles"] = invalid
+        if not exports:
+            totals.update(detailSync={"status": "recoverable"}, error="无法核验本批导出原件")
     totals.update(added=journal.get("added", 0), updated=journal.get("updated", 0))
     return totals
 
