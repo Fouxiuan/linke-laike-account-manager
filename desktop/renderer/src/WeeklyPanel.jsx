@@ -31,6 +31,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
   const [rosterIds, setRosterIds] = useState([]);
   const [weekIds, setWeekIds] = useState([]);
   const [rosterBusy, setRosterBusy] = useState(false);
+  const selectedChoices = (job?.result?.conflicts || []).filter(row => row.evidence && choices[row.merchant]?.evidence === row.evidence);
   useEffect(() => {
     if (open) api.lastReport().then(last => {
       setJob(last);
@@ -54,7 +55,10 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
   async function run(resume, confirmedMissing = false) {
     setBusy(true); setError('');
     try {
-      const result = resume ? await api.resumeReport({ id: job.id, choices, confirmedMissing }) : await api.report({ ids, start, end, base });
+      const result = resume ? await api.resumeReport({ id: job.id, confirmedMissing,
+        choices: Object.fromEntries(selectedChoices.map(({ merchant }) => [merchant, choices[merchant].account])),
+        choiceEvidence: Object.fromEntries(selectedChoices.map(({ merchant, evidence }) => [merchant, evidence])),
+      }) : await api.report({ ids, start, end, base });
       setJob(result); setChoices({});
       if (result.takenOver) onTakeOver(result.takenOver);
       setHistory(await api.reportHistory());
@@ -65,7 +69,9 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       setJob(await api.lastReport());
     } finally { setBusy(false); }
   }
-  const label = id => job?.accounts.find(account => account.id === id)?.displayName || id;
+  const label = id => job?.accounts.find(account => account.id === id)?.displayName ||
+    job?.roster?.accounts.find(account => account.id === id)?.displayName ||
+    accounts.find(account => account.id === id)?.displayName || id;
   const completion = job?.completion;
   const canSupplement = completion?.missingAccounts.filter(member => accounts.some(card =>
     card.id === member.id && card.platform === 'linke' && card.status === 'ready'));
@@ -162,13 +168,17 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
         <p>明细同步 · {job.result?.detailSync?.status === 'verified' ? '已回读核验' :
           job.result?.detailSync?.status === 'recoverable' ? '待恢复' : '尚未回读核验'}</p>
         {job.result?.error && <Alert type="error" message={job.result.error} />}
-        {job.result?.conflicts.map(row => <fieldset key={row.merchant}><legend>商家 {row.merchant}</legend>
+        {job.result?.choiceError && <Alert type="warning" message={job.result.choiceError} />}
+        {job.result?.conflicts.map(row => <fieldset key={row.evidence}>
+          <legend>商家 {row.merchant} · {row.scope === 'required' ? '应报来源冲突' : '本批明细冲突'}</legend>
           {Object.entries(row.sources).map(([id, fields]) => <p key={id}>{label(id)} · {Object.entries(fields).map(([field, value]) => `${field} ${value ?? '空'}`).join('，')}</p>)}
-          <Select aria-label={`选择商家 ${row.merchant} 的来源`} placeholder="选择采用的账号" style={{ minWidth: 180 }}
-            options={Object.keys(row.sources).map(id => ({ value: id, label: label(id) }))} value={choices[row.merchant]}
-            onChange={id => setChoices(previous => ({ ...previous, [row.merchant]: id }))} /></fieldset>)}
+          <Select aria-label={`选择商家 ${row.merchant} 的来源`} placeholder="选择采用的账号" style={{ minWidth: 180 }} disabled={rosterBusy}
+            options={Object.keys(row.sources).map(id => ({ value: id, label: label(id) }))}
+            value={choices[row.merchant]?.evidence === row.evidence ? choices[row.merchant]?.account : undefined}
+            onChange={account => setChoices(previous => ({ ...previous, [row.merchant]: { account, evidence: row.evidence } }))} />
+        </fieldset>)}
         <Button disabled={rosterBusy || (!job.files.some(file => file.hash) && !completion?.originals.length)}
-          onClick={() => run(true)}>恢复明细同步</Button>
+          onClick={() => run(true)}>{selectedChoices.length ? '确认选源并同步明细' : '恢复明细同步'}</Button>
         {job.result?.error?.startsWith('上次新增回执不确定') &&
           <Popconfirm title="已在飞书确认上一批写入结束？应用将重新读取目标表，补传仍缺少的商家。" onConfirm={() => run(true, true)}>
             <Button disabled={rosterBusy}>已核对飞书，补传缺行</Button>

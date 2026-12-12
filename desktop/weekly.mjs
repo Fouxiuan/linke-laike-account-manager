@@ -223,8 +223,14 @@ function completeWeek(start, end, window = publicationWindow()) {
 const rosterKey = base => `weekly-roster:${base}`;
 const snapshotKey = ({ base, start, end }) => `weekly-roster:${base}:${start}:${end}`;
 const detailKey = job => `${snapshotKey(job)}:detail`;
+const choiceKey = job => `${snapshotKey(job)}:choices`;
 const evidenceTokens = originals => originals.map(({ originalToken }) => originalToken);
 const sameWeek = (left, right) => left.base === right.base && left.start === right.start && left.end === right.end;
+
+function mergeInput(job, completion) {
+  return { ...job, files: job.files.filter(item => item.hash && !item.error),
+    originals: completion?.originals || [], rosterVersion: completion?.rosterVersion };
+}
 
 function originalEvidence(job, file) {
   if (!job.rosterVersion || !file?.hash || file.error || file.summaryError !== null ||
@@ -256,12 +262,28 @@ export class WeeklyReports {
   async latest(batchId) {
     const job = await this.storage.read(batchId ? `weekly-batch:${assertAccountId(batchId)}` : 'weekly-last');
     if (!job) return null;
-    const { files, start, end, id, accounts, result, root, base } = job;
+    const { files, start, end, id, accounts, root, base } = job;
     const window = publicationWindow();
     const eligible = start === window.start && end === window.end;
     const snapshot = await this.storage.read(snapshotKey(job));
     const roster = await this.batchRoster(job, snapshot);
     const completion = await this.weekCompletion(job, snapshot, roster);
+    const inputs = mergeInput(job, completion);
+    let result = job.result;
+    if (completion) completion.choices = {};
+    if (inputs.originals.length > 1 || inputs.files.length > 1) {
+      const merged = await worker({ ...inputs, mode: 'merge' }, null, 120_000).catch(() => null);
+      if (merged && !Object.keys(merged.invalidOriginals).length) {
+        const { choices, conflicts } = await this.conflictChoices(job, completion, merged.conflicts);
+        if (completion) completion.choices = choices;
+        result = { added: 0, updated: 0, ...result, unique: merged.unique, conflicts };
+      } else {
+        if (completion) completion.detailSync = { status: 'recoverable' };
+        if (result) result = { ...result, conflicts: [], choiceError: '无法重新核验冲突，请恢复明细同步' };
+      }
+    } else if (result?.conflicts?.length) {
+      result = { ...result, conflicts: [] };
+    }
     return { files, start, end, id, accounts, result, root, base, roster, completion,
       publicationWindow: { ...window, eligible } };
   }
@@ -490,37 +512,78 @@ export class WeeklyReports {
     });
   }
 
-  async resume({ id, choices, confirmedMissing = false }) {
+  async resume({ id, choices, choiceEvidence, confirmedMissing = false }) {
     return this.locked(async () => {
       const job = await this.storage.read(`weekly-batch:${assertAccountId(id)}`);
       if (!job || job.id !== id) throw new WeeklyError('批次已改变，请刷新');
-      for (const [merchant, account] of Object.entries(choices || {})) {
-        const conflict = job.result?.conflicts?.find(row => row.merchant === merchant);
-        if (!conflict || !Object.hasOwn(conflict.sources, account)) throw new WeeklyError('冲突选择无效');
-        job.choices[merchant] = account;
-      }
-      await this.save(job);
-      return this.upload(job, confirmedMissing === true && job.result?.error?.startsWith('上次新增回执不确定'));
+      return this.upload(job, { choices, choiceEvidence,
+        confirmedMissing: confirmedMissing === true && job.result?.error?.startsWith('上次新增回执不确定') });
     });
   }
 
-  async upload(job, confirmedMissing = false) {
-    const files = job.files.filter(item => item.hash && !item.error);
+  async conflictChoices(job, completion, candidates, submission) {
+    const previous = completion ? await this.storage.read(choiceKey(job)) : null;
+    const scoped = previous?.version === completion?.rosterVersion ? previous?.choices : null;
+    const verified = {};
+    const choices = {};
+    const localChoices = { ...job.choices };
+    const conflicts = [];
+    const rejected = new Set(Object.keys(submission?.choices || {}));
+    const shown = new Map(job.result?.conflicts?.map(conflict => [conflict.merchant, conflict.evidence]));
+    for (const conflict of candidates) {
+      const { merchant, evidence, scope, sources } = conflict;
+      const required = scope === 'required';
+      const stored = scoped?.[merchant];
+      let account = required ? (stored?.evidence === evidence ? stored.account : undefined) : localChoices[merchant];
+      if (rejected.has(merchant)) {
+        const selected = submission.choices[merchant];
+        const displayedEvidence = submission.choiceEvidence?.[merchant] ?? shown.get(merchant);
+        if (typeof selected === 'string' && Object.hasOwn(sources, selected) && displayedEvidence === evidence) {
+          rejected.delete(merchant);
+          account = selected;
+          if (!required) localChoices[merchant] = account;
+        }
+      }
+      if (!Object.hasOwn(sources, account)) {
+        conflicts.push(conflict);
+      } else if (required) {
+        verified[merchant] = { evidence, account };
+        choices[merchant] = account;
+      }
+    }
+    if (submission) {
+      if (completion && (previous || Object.keys(verified).length)) {
+        const next = { version: completion.rosterVersion, choices: verified };
+        if (JSON.stringify(previous) !== JSON.stringify(next)) await this.storage.write(choiceKey(job), next);
+      }
+      if (JSON.stringify(job.choices) !== JSON.stringify(localChoices)) {
+        job.choices = localChoices;
+        await this.save(job);
+      }
+    }
+    return { choices, localChoices, conflicts, rejected: [...rejected] };
+  }
+
+  async upload(job, submission = {}) {
     const snapshot = await this.storage.read(snapshotKey(job));
     const completion = await this.weekCompletion(job, snapshot, await this.batchRoster(job, snapshot));
-    const originals = completion?.originals || [];
+    const inputs = mergeInput(job, completion);
+    const { files, originals } = inputs;
     if (files.length || originals.length) {
       const key = createHash('sha256').update(`${job.base}/${job.start}/${job.end}`).digest('hex');
       const journal = join(this.stateDir, `${key}.json`);
       await mkdir(dirname(journal), { recursive: true });
       job.result = { conflicts: [], unique: 0, added: 0, updated: 0, ...job.result,
-        error: undefined, detailSync: { status: 'recoverable' } };
+        error: undefined, choiceError: undefined, detailSync: { status: 'recoverable' } };
       await this.save(job);
       if (snapshot) await this.storage.write(detailKey(job), null);
       let detailSync = { status: 'recoverable' };
       try {
         const { requiredDetailSync, ...result } = await worker(
-          { ...job, files, originals, journal, confirmedMissing, mode: 'sync' }, null, 1_800_000,
+          { ...inputs, journal, confirmedMissing: submission.confirmedMissing, mode: 'sync' }, msg => {
+            if (msg.kind !== 'choices') throw new WeeklyError('周报返回了无效请求');
+            return this.conflictChoices(job, completion, msg.conflicts, submission);
+          }, 1_800_000,
         );
         job.result = result;
         detailSync = requiredDetailSync;
