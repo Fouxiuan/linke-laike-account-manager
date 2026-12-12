@@ -169,6 +169,158 @@ test('首次发布须确认预览，只更新原汇总的变更字段，回读�
   await assert.rejects(reports.publishSummary(request), /已发布/);
 });
 
+const nextWeek = { base, start: '2026-12-11', end: '2026-12-17', ids: [account] };
+const nextRange = '2026-12-11至2026-12-17';
+const publicationWrites = state => state.requests.filter(item =>
+  ['summary', 'publications'].includes(item.table) && !item.command.endsWith('-list'));
+
+test('新周明细回读后自动发布，沿用远端单行记录和原汇总表', { skip: !python }, async t => {
+  const { reports, request, root, getFeishu, setFeishu } = await readyPublication(t);
+  const first = await reports.publishSummary(request);
+  const state = await getFeishu();
+  state.rows.publications = { remote: { ...state.rows.publications.rec1, 发布ID: 'other-client' } };
+  await setFeishu({ ...state, requests: [] });
+  t.mock.timers.tick(7 * 86400000);
+  const batch = await reports.run(nextWeek, root);
+  assert.equal(batch.completion.detailSync.status, 'verified');
+  const after = await getFeishu();
+  assert.equal(after.rows.summary.rec1.统计区间, nextRange);
+  const published = await reports.publicationStatus({ base });
+  assert.equal(published.scope.summaryTable, first.scope.summaryTable);
+  assert.notEqual(published.publicationId, first.publicationId);
+  assert.deepEqual(after.rows.publications, {
+    remote: { 发布ID: published.publicationId, 统计区间: nextRange, 发布状态: '已发布' },
+  });
+  const writes = publicationWrites(after);
+  assert.equal(writes[0].body.update_records.remote.发布状态, '更新中');
+  assert.equal(writes.at(-1).body.update_records.remote.发布状态, '已发布');
+  const readback = table => after.requests.findLastIndex(item => item.table === table && item.command === 'record-list');
+  assert.ok(readback('new-week') < after.requests.indexOf(writes[0]));
+  assert.ok(readback('summary') > after.requests.indexOf(writes[1]));
+  assert.ok(readback('summary') < after.requests.indexOf(writes.at(-1)));
+});
+
+test('新周缺报、冲突、明细回读失败及远端待恢复均不写汇总，预览与历史补采不触发自动发布', { skip: !python }, async t => {
+  const { reports, request, root, getFeishu, setFeishu, originals, makeOriginal } = await readyPublication(t);
+  await reports.publishSummary(request);
+  await reports.configureRoster({ base, ids: [account, failedAccount] });
+  await setFeishu({ ...await getFeishu(), requests: [] });
+  t.mock.timers.tick(7 * 86400000);
+  const partial = await reports.run(nextWeek, root);
+  assert.equal(partial.completion.complete, false);
+  originals.set(failedAccount, makeOriginal('conflict.xlsx', ['商家ID', '商家名称', ...rawMetrics],
+    [[merchant, '测试门店', '-', 56]]));
+  const conflict = await reports.run({ ...nextWeek, ids: [failedAccount] }, root);
+  assert.equal(conflict.completion.detailSync.status, 'blocked-conflicts');
+  await setFeishu({ ...await getFeishu(), ignoreGmv: true });
+  const failed = await reports.resume({ id: conflict.id, choices: { [merchant]: failedAccount } });
+  assert.equal(failed.completion.detailSync.status, 'recoverable');
+  const state = await getFeishu();
+  assert.deepEqual(publicationWrites(state), []);
+  assert.equal(state.rows.publications.rec1.统计区间, range);
+  state.rows.publications.rec1 = { 发布ID: 'other', 统计区间: range, 发布状态: '待恢复' };
+  await setFeishu({ ...state, ignoreGmv: false });
+  const blocked = await reports.resume({ id: conflict.id });
+  assert.equal(blocked.completion.detailSync.status, 'verified');
+  assert.match(blocked.summary.message, /待恢复/);
+  const remote = await getFeishu();
+  assert.deepEqual(publicationWrites(remote), []);
+  remote.rows.publications.rec1.发布状态 = '已发布';
+  await setFeishu(remote);
+  await reports.latest();
+  assert.equal((await reports.previewSummary(blocked)).action, 'next');
+  await reports.resume(request);
+  assert.deepEqual(publicationWrites(await getFeishu()), []);
+  await reports.resume({ id: conflict.id });
+  assert.equal((await getFeishu()).rows.summary.rec1.支付GMV, 56);
+});
+
+test('调整名单及确认零家后须重新同步，远端上期可自动接续，恢复时核对原记录 ID', { skip: !python }, async t => {
+  const { reports, restart, request, root, getFeishu, setFeishu, originals, makeOriginal } = await readyPublication(t);
+  const state = await getFeishu();
+  const prior = { 发布ID: 'other', 统计区间: '2026-11-27至2026-12-03', 发布状态: '已发布' };
+  state.blocks.push({ id: 'publications', name: '周数据发布记录', type: 'table' });
+  state.fields.publications = Object.keys(prior).map(name => ({ name, type: 'text' }));
+  state.rows.publications = { remote: prior };
+  state.rows.summary.rec1.统计区间 = prior.统计区间;
+  await setFeishu({ ...state, requests: [], loseTableAck: 'summary' });
+  const { roster } = await reports.latest(request.id);
+  await reports.reviseRoster({ base, start, end, ids: [account, failedAccount], version: roster.version, confirmed: true });
+  originals.set(failedAccount, makeOriginal('zero.xlsx', ['商家ID', '商家名称', ...rawMetrics], []));
+  const zero = await reports.run({ base, start, end, ids: [failedAccount] }, root);
+  const confirmed = await reports.confirmZero({ id: zero.id, account: failedAccount, version: zero.roster.version,
+    originalToken: zero.roster.accounts[1].originalToken });
+  assert.equal(confirmed.completion.detailSync.status, 'not-synced');
+  await assert.rejects(reports.previewSummary(zero), /回读核验/);
+  assert.deepEqual(publicationWrites(await getFeishu()), []);
+  const synced = await reports.resume({ id: zero.id });
+  assert.equal(synced.completion.detailSync.status, 'verified');
+  const pending = await getFeishu();
+  assert.equal(pending.rows.publications.remote.发布状态, '待恢复');
+  const client = restart();
+  const resume = () => client.resumeSummary({ base, publicationId: pending.rows.publications.remote.发布ID });
+  const replaced = structuredClone(pending);
+  replaced.rows.publications = { replaced: pending.rows.publications.remote };
+  await setFeishu({ ...replaced, requests: [] });
+  await assert.rejects(resume(), /记录 ID/);
+  assert.deepEqual(publicationWrites(await getFeishu()), []);
+  await setFeishu({ ...pending, requests: [] });
+  assert.equal((await resume()).status, '已发布');
+  const after = await getFeishu();
+  assert.equal(after.rows.publications.remote.统计区间, range);
+  assert.equal(after.rows.summary.rec1.支付GMV, 0);
+  assert.ok(publicationWrites(after).every(item => item.command !== 'record-batch-create'));
+});
+
+test('同周重跑相同内容跳过，全部差异须按原预览及当前发布记录确认', { skip: !python }, async t => {
+  const { reports, request, root, originals, makeOriginal, getFeishu, setFeishu } = await readyPublication(t);
+  const first = await reports.publishSummary(request);
+  await setFeishu({ ...await getFeishu(), requests: [] });
+  const repeated = await reports.resume(request);
+  assert.equal(repeated.summary.action, 'unchanged');
+  assert.equal((await reports.previewSummary(request)).confirmation, undefined);
+  assert.deepEqual(publicationWrites(await getFeishu()), []);
+  t.mock.timers.tick(1000);
+  originals.set(account, makeOriginal('changed.xlsx', ['商家ID', '商家名称', ...rawMetrics], [
+    [merchant, '测试门店', 90, 42], ['22', '新增门店', 80, 23],
+  ]));
+  const batch = await reports.run({ base, start, end, ids: [account] }, root);
+  assert.equal(batch.summary.action, 'same');
+  const state = await getFeishu();
+  assert.deepEqual(publicationWrites(state), []);
+  for (let index = 1; index <= 5; index++) state.rows.master[`add${index}`] = { 门店名字: `新增${index}` };
+  await setFeishu({ ...state, requests: [] });
+  const preview = await reports.previewSummary(batch);
+  assert.equal(preview.changes.length, 6);
+  assert.equal(preview.changes[0].name, '测试门店');
+  assert.deepEqual(preview.changes[0].fields, {
+    门店经营分: { before: null, after: '90' }, 支付GMV: { before: 0, after: 42 },
+  });
+  assert.deepEqual(preview.changes[5].fields.门店名称, { before: null, after: '新增5' });
+  const confirm = () => reports.publishSummary({ id: batch.id, confirmation: preview.confirmation });
+  state.fields.summary.find(field => field.name === '支付GMV').id = 'replacement';
+  await setFeishu({ ...state, requests: [] });
+  await assert.rejects(confirm(), /重新预览/);
+  assert.ok((await getFeishu()).requests.every(item => item.command.endsWith('-list')));
+  delete state.fields.summary.find(field => field.name === '支付GMV').id;
+  state.rows.publications.rec1.发布ID = 'other';
+  await setFeishu({ ...state, requests: [] });
+  await assert.rejects(confirm(), /重新预览/);
+  assert.ok((await getFeishu()).requests.every(item => item.command.endsWith('-list')));
+  state.rows.publications = { replaced: { ...state.rows.publications.rec1, 发布ID: first.publicationId } };
+  await setFeishu({ ...state, requests: [] });
+  await assert.rejects(confirm(), /重新预览/);
+  assert.ok((await getFeishu()).requests.every(item => item.command.endsWith('-list')));
+  const { confirmation } = await reports.previewSummary(batch);
+  const done = await reports.publishSummary({ id: batch.id, confirmation });
+  const after = await getFeishu();
+  assert.equal(after.rows.publications.replaced.发布ID, done.publicationId);
+  assert.equal(after.rows.publications.replaced.发布状态, '已发布');
+  assert.equal(after.rows.summary.rec1.支付GMV, 42);
+  assert.equal(after.rows.summary.rec1.人工, '原值');
+  assert.equal(Object.keys(after.rows.summary).length, 7);
+});
+
 test('汇总回读不一致冻结整期，重启跨周后按锁定范围恢复', { skip: !python }, async t => {
   const { reports, restart, request, getFeishu, setFeishu, originals } = await readyPublication(t);
   await setFeishu({ ...await getFeishu(), ignoreGmv: true });
@@ -200,6 +352,31 @@ test('汇总回读不一致冻结整期，重启跨周后按锁定范围恢复',
   assert.equal(Object.keys(after.rows.summary).length, 2);
   assert.deepEqual(after.requests.filter(item => item.table === 'summary' && !item.command.endsWith('-list'))
     .map(item => item.body), [{ update_records: { rec1: { 支付GMV: 0 } } }]);
+});
+
+test('跨周恢复先回读锁定结果，再自动发布同 Base 已完成明细核验的新周', { skip: !python }, async t => {
+  const { reports, restart, request, root, originals, makeOriginal, getFeishu, setFeishu } = await readyPublication(t);
+  await setFeishu({ ...await getFeishu(), ignoreGmv: true });
+  await assert.rejects(reports.publishSummary(request), /回读不一致/);
+  const pending = await reports.publicationStatus({ base });
+  await setFeishu({ ...await getFeishu(), ignoreGmv: false, requests: [] });
+  t.mock.timers.tick(7 * 86400000);
+  originals.set(account, makeOriginal('next.xlsx', ['商家ID', '商家名称', ...rawMetrics], [[merchant, '测试门店', 95, 77]]));
+  const batch = await reports.run(nextWeek, root);
+  assert.equal(batch.completion.detailSync.status, 'verified');
+  await assert.rejects(reports.previewSummary(batch), /先恢复/);
+  assert.deepEqual(publicationWrites(await getFeishu()), []);
+  const client = restart();
+  await client.resumeSummary({ base, publicationId: pending.publicationId });
+  const state = await getFeishu();
+  assert.deepEqual(publicationWrites(state).map(item => item.body.update_records.rec1), [
+    { 发布状态: '更新中' }, { 支付GMV: 0 }, { 发布状态: '已发布' },
+    { 发布ID: state.rows.publications.rec1.发布ID, 统计区间: nextRange, 发布状态: '更新中' },
+    { 门店经营分: '95', 支付GMV: 77, 统计区间: nextRange }, { 发布状态: '已发布' },
+  ]);
+  assert.equal((await client.publicationStatus({ base })).scope.end, nextWeek.end);
+  assert.equal(state.rows.summary.rec2.门店数据状态, '本周无记录');
+  assert.equal(state.rows.summary.rec2.支付GMV, null);
 });
 
 test('汇总新增丢回执且暂时不可见时拒绝重发，读到原行后可恢复', { skip: !python }, async t => {

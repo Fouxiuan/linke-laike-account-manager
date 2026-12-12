@@ -290,8 +290,7 @@ export class WeeklyReports {
       publicationWindow: { ...window, eligible } };
   }
 
-  async summaryInput(id) {
-    const job = await this.latest(assertAccountId(id));
+  summaryInput(job) {
     if (!job?.publicationWindow.eligible) throw new WeeklyError('仅最近结束的完整统计周可预览汇总');
     const { completion } = job;
     if (!completion?.complete || completion.detailSync.status !== 'verified' || !completion.detailSync.table) {
@@ -303,8 +302,10 @@ export class WeeklyReports {
 
   async previewSummary({ id }) {
     return this.locked(async () => {
-      const inputs = await this.summaryInput(id);
-      return worker({ mode: 'preview-summary', base: inputs.base, inputs }, null, 1_800_000);
+      const inputs = this.summaryInput(await this.latest(assertAccountId(id)));
+      const previous = await this.publicationStatus(inputs);
+      if (previous && previous.status !== '已发布') throw new WeeklyError('请先恢复未完成的发布');
+      return worker({ mode: 'preview-summary', base: inputs.base, inputs, previous }, null, 1_800_000);
     });
   }
 
@@ -325,13 +326,22 @@ export class WeeklyReports {
   async publishSummary({ id, confirmation }) {
     return this.locked(async () => {
       if (!confirmation || typeof confirmation !== 'string') throw new WeeklyError('请先确认汇总预览');
-      const batch = await this.storage.read(`weekly-batch:${assertAccountId(id)}`);
+      const batch = await this.latest(assertAccountId(id));
       if (!batch) throw new WeeklyError('批次已改变，请刷新');
       const previous = await this.publicationStatus(batch);
-      if (previous) throw new WeeklyError(previous.status === '已发布' ? '该 Base 已发布过汇总' : '请先恢复未完成的发布');
-      const inputs = await this.summaryInput(id);
-      return this.writeSummary({ mode: 'publish-summary', base: inputs.base, inputs, confirmation, publicationId: randomUUID() });
+      if (previous && previous.status !== '已发布') throw new WeeklyError('请先恢复未完成的发布');
+      return this.writeSummary({ mode: 'publish-summary', base: batch.base, inputs: this.summaryInput(batch),
+        previous, confirmation, publicationId: randomUUID() });
     });
+  }
+
+  async autoPublish(batch) {
+    if (!batch.publicationWindow.eligible || !batch.completion?.complete ||
+        batch.completion.detailSync.status !== 'verified') return;
+    const previous = await this.publicationStatus(batch);
+    if (previous && previous.status !== '已发布') return;
+    return this.writeSummary({ mode: 'publish-summary', base: batch.base, inputs: this.summaryInput(batch),
+      previous, automatic: true, publicationId: randomUUID() });
   }
 
   async resumeSummary({ base: input, publicationId, confirmedMissing }) {
@@ -341,7 +351,13 @@ export class WeeklyReports {
       if (!state || state.publicationId !== publicationId || state.status === '已发布' || state.scope.base !== base) {
         throw new WeeklyError('待恢复的发布已改变，请刷新');
       }
-      return this.writeSummary({ mode: 'resume-summary', base, state, confirmedMissing });
+      const recovered = await this.writeSummary({ mode: 'resume-summary', base, state, confirmedMissing });
+      const window = { base, ...publicationWindow() };
+      if (recovered.scope.end < window.end) {
+        const [batch] = await this.weekBatches(window);
+        if (batch) await this.autoPublish(await this.latest(batch.id));
+      }
+      return recovered;
     });
   }
 
@@ -357,6 +373,7 @@ export class WeeklyReports {
       await this.storage.write(key, msg.state);
       return true;
     }, 1_800_000);
+    if (result.action) return result;
     await this.storage.write(key, result);
     return this.publicationStatus(job);
   }
@@ -670,6 +687,9 @@ export class WeeklyReports {
       }
     }
     await this.save(job);
-    return this.latest();
+    const batch = await this.latest();
+    try { batch.summary = await this.autoPublish(batch); }
+    catch (error) { batch.summary = { action: 'blocked', message: error.message }; }
+    return batch;
   }
 }

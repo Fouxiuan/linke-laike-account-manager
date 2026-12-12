@@ -32,16 +32,19 @@ export default function WeeklySummaryPreview({ id, disabled, onPublish }) {
           {merchants?.length > 0 && ` · 商家 ID ${merchants.join('、')}`}
           {records?.length > 0 && ` · 记录 ${records.join('、')}`}
         </li>)}</ul>
-      </> : <>
+      </> : preview.action === 'unchanged' ? <Alert type="success" message="本期已发布，汇总内容一致，无需重发" /> : <>
         <SummaryChanges counts={preview.counts} changes={preview.changes} />
-        <Popconfirm title={`确认首次覆盖 ${preview.scope.start} 至 ${preview.scope.end} 的汇总？`}
+        {preview.action === 'next' ? <Alert type="info" message="请重新同步明细，回读核验通过后将自动发布新周" /> :
+        <Popconfirm title={`确认${preview.action === 'same' ? '重发' : '首次覆盖'} ${preview.scope.start} 至 ${preview.scope.end} 的汇总？`}
           description={`影响 ${preview.counts.affected} 家，清空 ${preview.counts.clearedMetrics} 项指标。`}
           onConfirm={() => {
             setPreview(null);
             return onPublish({ id, confirmation: preview.confirmation });
           }}>
-          <Button type="primary" disabled={disabled || !preview.confirmation}>确认覆盖并发布</Button>
-        </Popconfirm>
+          <Button type="primary" disabled={disabled || !preview.confirmation}>
+            {preview.action === 'same' ? '确认差异并重发' : '确认覆盖并发布'}
+          </Button>
+        </Popconfirm>}
       </>}
     </>}
   </fieldset>;
@@ -63,8 +66,8 @@ function SummaryChanges({ counts, changes }) {
           {row.clearedMetrics.length > 0 && ` · 清空 ${row.clearedMetrics.join('、')}`}
         </li>)}</ul>
       </details>
-      <details open><summary>变更样例（最多 5 家）</summary>
-        <ul>{changes.slice(0, 5).map(row => <li key={row.recordId ?? storeLabel(row)}>
+      <details open><summary>全部变更明细（{changes.length} 家）</summary>
+        <ul>{changes.map(row => <li key={row.recordId ?? storeLabel(row)}>
           {storeLabel(row)}{row.recordId == null && ' · 拟新增'} · {row.status}
           <ul>{Object.entries(row.fields).map(([field, { before, after }]) => <li key={field}>
             {field}：{valueLabel(before)} → {valueLabel(after)}

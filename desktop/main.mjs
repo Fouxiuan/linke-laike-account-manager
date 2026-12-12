@@ -134,8 +134,8 @@ function installIpc() {
   expose('weekly:history', () => reports.history(), { noPayload: true });
   expose('weekly:batch', ({ id }) => reports.latest(id));
   expose('weekly:preview-summary', async payload => {
-    const { scope, counts, blockers, changes, confirmation } = await reports.previewSummary(payload);
-    return { scope, counts, blockers, changes, confirmation };
+    const { scope, counts, blockers, changes, action, confirmation } = await reports.previewSummary(payload);
+    return { scope, counts, blockers, changes, action, confirmation };
   });
   expose('weekly:publications', () => reports.publications(), { noPayload: true });
   expose('weekly:publish-summary', payload => reports.publishSummary(payload));

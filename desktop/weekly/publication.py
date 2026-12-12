@@ -1,15 +1,15 @@
 import json
 from contextlib import suppress
+from datetime import date, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
 from feishu import same_cell
-from summary import METRICS, PERIOD, STATUS, STORE_ID, SUMMARY_NAME, field_schema, preview_summary
+from summary import MANAGED, PERIOD, STATUS, STORE_ID, SUMMARY_NAME, field_schema, preview_summary
 
 
 LOG = "周数据发布记录"
 LOG_FIELDS = ["发布ID", PERIOD, "发布状态"]
-MANAGED = [SUMMARY_NAME, STORE_ID, PERIOD, STATUS, *METRICS]
 
 
 def canonical(value):
@@ -21,6 +21,7 @@ def snapshot(inputs, preview):
                 for row in preview["expectedRows"]]
     patch = preview["patch"]
     return dict(inputs=inputs, scope=preview["scope"], masterRows=preview["masterRows"],
+                managedSchema=preview["managedSchema"],
                 expectedRows=sorted(expected, key=canonical), changes=sorted(preview["changes"], key=canonical),
                 patch=dict(creates=sorted(patch["creates"], key=canonical), updates=patch["updates"]))
 
@@ -33,18 +34,36 @@ def log_table(base):
     return tables[0] if tables else None
 
 
-def publication_blocker(base, log):
+def current_record(base, log):
     if not log:
-        return None
+        return {}
     schema = field_schema(base, log)
     if any(schema.get(name, {}).get("type") != "text" for name in LOG_FIELDS):
         raise ValueError("周数据发布记录字段异常")
-    records = [fields for _, fields in base.records(log, LOG_FIELDS)]
+    records = list(base.records(log, LOG_FIELDS))
+    if len(records) > 1 or (records and (not isinstance(records[0][0], str) or not records[0][0].strip())):
+        raise ValueError("无法唯一定位周数据发布记录，请检查其他客户端")
+    return dict(records)
+
+
+def publication_policy(records, inputs, previous):
     if not records:
-        return None
-    current = next((row for row in records if row.get("发布状态") != "已发布"), records[-1])
-    return {"code": "existing-publication",
-            "message": f"该 Base {current.get(PERIOD)} {current.get('发布状态')}，请核对原发布记录"}
+        if previous:
+            raise ValueError("已发布记录缺失，请核对飞书")
+        return "first"
+    current = next(iter(records.values()))
+    period, status = current.get(PERIOD), current.get("发布状态")
+    if status != "已发布":
+        raise ValueError(f"该 Base {period} {status}，请先恢复原发布")
+    try:
+        start, end = map(date.fromisoformat, period.split("至"))
+    except (AttributeError, ValueError):
+        raise ValueError("已发布统计区间异常，请核对飞书") from None
+    if (not isinstance(current.get("发布ID"), str) or not current["发布ID"].strip()
+            or start.weekday() != 4 or end - start != timedelta(days=6) or period != f"{start}至{end}"
+            or str(end) > inputs["end"] or (previous and str(end) < previous["scope"]["end"])):
+        raise ValueError("已发布记录或统计区间异常，请核对飞书")
+    return "next" if str(end) < inputs["end"] else "same"
 
 
 def create_rows(base, table, rows):
@@ -127,24 +146,49 @@ def publication(base, job, request):
     if job["mode"] == "resume-summary":
         return publish(base, job["state"], log_table(base), request, job.get("confirmedMissing"))
     preview_only = job["mode"] == "preview-summary"
+    automatic = job.get("automatic")
     inputs = job["inputs"]
-    preview = preview_summary(base, inputs)
     log = log_table(base)
-    blocker = publication_blocker(base, log)
-    if blocker:
-        preview["blockers"].append(blocker)
+    previous = job.get("previous")
+    try:
+        records = current_record(base, log)
+        action = publication_policy(records, inputs, previous)
+    except ValueError as error:
+        if not preview_only:
+            raise
+        preview = preview_summary(base, inputs)
+        preview["blockers"].append({"code": "existing-publication", "message": str(error)})
         preview.update(patch=None, expectedRows=[], changes=[])
+        return preview
+    if automatic and action == "first":
+        return dict(action=action)
+    preview = preview_summary(base, inputs)
+    if previous and previous["scope"]["summaryTable"] != preview["scope"]["summaryTable"]:
+        raise ValueError("原汇总表已改变，请核对飞书")
     if preview["blockers"]:
         if preview_only:
             return preview
         raise ValueError(preview["blockers"][0]["message"] + "，请重新预览")
-    state = snapshot(inputs, preview)
-    confirmation = sha256(canonical(state).encode()).hexdigest()
-    if preview_only:
-        return {**preview, "confirmation": confirmation}
-    if confirmation != job["confirmation"]:
-        raise ValueError("原件、范围或变更已改变，请重新预览并确认")
-    state.update(publicationId=job["publicationId"], status="更新中", log=log)
+    if action == "same" and not preview["changes"]:
+        action = "unchanged"
+    if automatic and action != "next":
+        return dict(action=action)
+    if not automatic and action in ("unchanged", "next"):
+        if preview_only:
+            return {**preview, "action": action}
+        raise ValueError("已发布内容或期次已改变，请重新预览")
+    state = dict(snapshot(inputs, preview), log=log, previous=records)
+    if not automatic:
+        confirmation = sha256(canonical(state).encode()).hexdigest()
+        if preview_only:
+            return {**preview, "action": action, "confirmation": confirmation}
+        if confirmation != job["confirmation"]:
+            raise ValueError("原件、范围或变更已改变，请重新预览并确认")
+    if log_table(base) != log or current_record(base, log) != records:
+        raise ValueError("发布记录已改变，请重新预览")
+    state.update(publicationId=job["publicationId"], status="更新中")
+    if records:
+        state["record"] = next(iter(records))
     request("begin", state=state)
     return publish(base, state, log, request)
 
@@ -175,8 +219,11 @@ def publish(base, state, log, request, confirmed=None):
             raise ValueError("发布记录表创建回执不确定")
     metadata = {"发布ID": state["publicationId"], PERIOD: f"{inputs['start']}至{inputs['end']}", "发布状态": "更新中"}
     try:
-        records = dict(base.records(log, LOG_FIELDS))
-        if not records:
+        records = current_record(base, log)
+        if state.get("previous") and records == state["previous"]:
+            update_rows(base, log, {state["record"]: metadata})
+            records = dict(base.records(log, LOG_FIELDS))
+        elif not records and not state.get("record"):
             missing = state.get("creatingRecord")
             state.update(log=log, creatingRecord=True)
             checkpoint("发布记录新增", [log] if missing else [], [state["publicationId"]])
@@ -185,17 +232,24 @@ def publish(base, state, log, request, confirmed=None):
         if len(records) != 1:
             raise ValueError("发布记录不一致，请检查其他客户端")
         record, fields = next(iter(records.items()))
+        if record != state.get("record", record):
+            raise ValueError("发布记录 ID 已改变，请检查其他客户端")
         status = fields.get("发布状态")
         if fields != {**metadata, "发布状态": status} or status not in ("更新中", "待恢复", "已发布"):
             raise ValueError("发布记录不一致，请检查其他客户端")
         if status == "已发布":
             verify_summary(base, state)
         else:
+            state["record"] = record
+            state.pop("previous", None)
+            checkpoint()
             if status == "待恢复":
                 update_rows(base, log, {record: {"发布状态": "更新中"}})
                 if dict(base.records(log, LOG_FIELDS)) != {record: metadata}:
                     raise ValueError("无法确认更新中状态")
             write_summary(base, state, checkpoint)
+            if dict(base.records(log, LOG_FIELDS)) != {record: metadata}:
+                raise ValueError("发布记录已改变，请检查其他客户端")
             update_rows(base, log, {record: {"发布状态": "已发布"}})
             if dict(base.records(log, LOG_FIELDS)) != {record: {**metadata, "发布状态": "已发布"}}:
                 raise ValueError("已发布回执不确定")
@@ -203,7 +257,7 @@ def publish(base, state, log, request, confirmed=None):
         with suppress(Exception):
             records = dict(base.records(log, LOG_FIELDS))
             owned = {record: {"发布状态": "待恢复"} for record, fields in records.items() if fields == metadata}
-            if len(owned) == 1:
+            if len(owned) == len(records) == 1 and (not state.get("record") or state["record"] in owned):
                 update_rows(base, log, owned)
         raise
     return dict(publicationId=state["publicationId"], scope=state["scope"], status="已发布")

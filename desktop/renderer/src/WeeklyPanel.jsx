@@ -57,8 +57,10 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
   }
   async function publish(action) {
     setRosterBusy(true); setError('');
-    try { await action(); }
-    catch (error) { setError(error.message); }
+    try {
+      await action();
+      if (job) setJob(await api.reportBatch({ id: job.id }));
+    } catch (error) { setError(error.message); }
     finally {
       await api.reportPublications().then(setPublications).catch(error => setError(error.message));
       setRosterBusy(false);
@@ -79,12 +81,16 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
     } catch (error) {
       setError(error.message);
       setJob(await api.lastReport());
-    } finally { setBusy(false); }
+    } finally {
+      await api.reportPublications().then(setPublications).catch(error => setError(error.message));
+      setBusy(false);
+    }
   }
   const label = id => job?.accounts.find(account => account.id === id)?.displayName ||
     job?.roster?.accounts.find(account => account.id === id)?.displayName ||
     accounts.find(account => account.id === id)?.displayName || id;
   const completion = job?.completion;
+  const publication = publications.find(item => item.scope.base === job?.base);
   const canSupplement = completion?.missingAccounts.filter(member => accounts.some(card =>
     card.id === member.id && card.platform === 'linke' && card.status === 'ready'));
   const rosterOptions = members => [...new Map([
@@ -140,7 +146,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       {error && <Alert type="error" message={error} />}
       {publications.map(({ publicationId, scope, status, missing }) => <Alert key={publicationId}
         type={status === '已发布' ? 'success' : 'warning'}
-        message={`最新汇总 · ${scope.start} 至 ${scope.end} · ${status}`}
+        message={`最新汇总（本机记录） · ${scope.start} 至 ${scope.end} · ${status}`}
         description={<>
           Base {scope.base}{status !== '已发布' && ' · 整期暂不可用，恢复将沿用原确认结果'}
           {missing && <details><summary>{missing.message}</summary>
@@ -162,9 +168,12 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
         <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
           {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
-        {open && !publications.some(item => item.scope.base === job.base) &&
+        {job.summary?.action === 'blocked' && <Alert type="warning" message={job.summary.message} />}
+        {job.summary?.action === 'same' && <Alert type="warning" message="同周汇总有变化，请预览全部差异并确认重发" />}
+        {job.summary?.action === 'unchanged' && <Alert type="success" message="本期汇总内容一致，已跳过写入" />}
+        {open && (!publication || publication.status === '已发布') &&
           job.publicationWindow.eligible && completion?.complete && completion.detailSync.status === 'verified' &&
-          <WeeklySummaryPreview key={JSON.stringify([job.id, completion.rosterVersion,
+          <WeeklySummaryPreview key={JSON.stringify([job.id, publication?.publicationId, completion.rosterVersion,
             completion.originals.map(original => original.originalToken), completion.choices])}
             id={job.id} disabled={rosterBusy} onPublish={payload => publish(() => api.publishReportSummary(payload))} />}
         {completion && <fieldset><legend>本期跨批应报核验</legend>
@@ -213,7 +222,9 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
             onChange={account => setChoices(previous => ({ ...previous, [row.merchant]: { account, evidence: row.evidence } }))} />
         </fieldset>)}
         <Button disabled={rosterBusy || (!job.files.some(file => file.hash) && !completion?.originals.length)}
-          onClick={() => run(true)}>{selectedChoices.length ? '确认选源并同步明细' : '恢复明细同步'}</Button>
+          onClick={() => run(true)}>{selectedChoices.length ? '确认选源并同步明细' :
+            job.publicationWindow.eligible && completion?.complete && completion.detailSync.status !== 'recoverable' ?
+              '重新同步明细并核验发布资格' : '恢复明细同步'}</Button>
         {job.result?.error?.startsWith('上次新增回执不确定') &&
           <Popconfirm title="已在飞书确认上一批写入结束？应用将重新读取目标表，补传仍缺少的商家。" onConfirm={() => run(true, true)}>
             <Button disabled={rosterBusy}>已核对飞书，补传缺行</Button>

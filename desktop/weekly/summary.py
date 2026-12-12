@@ -11,6 +11,7 @@ SUMMARY_NAME = "门店名称"
 PERIOD = "统计区间"
 STATUS = "门店数据状态"
 METRICS = tuple(SUMMARY_FIELDS.values())
+MANAGED = [SUMMARY_NAME, STORE_ID, PERIOD, STATUS, *METRICS]
 
 
 def name_key(value):
@@ -75,6 +76,7 @@ def preview_summary(base, job):
         raise ValueError("汇总门店名称及门店ID须为文本列")
     masters = dict(base.records(master_table, [MASTER_NAME, *([STORE_ID] if STORE_ID in master_schema else [])]))
     existing = dict(base.records(summary_table, list(schema)))
+    managed_schema = {field: schema.get(field) for field in MANAGED}
     for field in (PERIOD, STATUS):
         schema.setdefault(field, {"name": field, "type": "text"})
 
@@ -189,6 +191,7 @@ def preview_summary(base, job):
         return preview
 
     preview["masterRows"] = masters
+    preview["managedSchema"] = managed_schema
     managed = {record: master for master, record in pairs.items() if record is not None}
     added = [master for master, record in pairs.items() if record is None]
     counts.update(noRecord=len(masters) - len(matches), outOfScope=len(existing) - len(managed), added=len(added))
