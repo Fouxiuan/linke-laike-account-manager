@@ -16,6 +16,7 @@ const id = '00000000-0000-4000-8000-000000000002';
 const failedAccount = '00000000-0000-4000-8000-000000000003';
 const unavailableAccount = '00000000-0000-4000-8000-000000000004';
 const invalidAccount = '00000000-0000-4000-8000-000000000005';
+const temporaryAccount = '00000000-0000-4000-8000-000000000006';
 const otherBase = 'SyntheticWeeklyBase67890';
 const start = '2026-12-04';
 const end = '2026-12-10';
@@ -88,6 +89,7 @@ book.save(sys.argv[1])
       { id: failedAccount, displayName: '另一测试账号', platform: 'linke', status: 'ready' },
       { id: unavailableAccount, displayName: '掉线测试账号', platform: 'linke', status: 'needs-login' },
       { id: invalidAccount, displayName: '原件损坏测试账号', platform: 'linke', status: 'ready' },
+      { id: temporaryAccount, displayName: '临时测试账号', platform: 'linke', status: 'ready' },
     ],
   };
   const reports = new WeeklyReports(accounts, null, storage, join(root, 'checkpoints'), {
@@ -191,6 +193,7 @@ test('双零须确认对应合格原件，重采或替换文件后旧确认失�
   assert.equal((await reports.resume({ id: batch.id })).roster.accounts[0].status, 'reported');
   const replacement = await reports.run({ base, start, end, ids: [account] }, root);
   assert.equal(replacement.roster.accounts[0].status, 'zero-unconfirmed');
+  assert.equal(replacement.completion.originals[0].batchId, batch.id);
   await assert.rejects(reports.confirmZero({ ...confirmation, id: replacement.id }), /原件/);
   await copyFile(makeOriginal('different.xlsx', headers, [[merchant, '测试门店']]).file, zero.file);
   assert.equal((await reports.latest(batch.id)).roster.accounts[0].status, 'raw-invalid');
@@ -322,4 +325,140 @@ test('新增提交后回执丢失，恢复时从实际周表确认已新增的�
   const feishu = await getFeishu();
   assert.equal(feishu.requests.filter(({ command }) => command === 'record-batch-create').length, 1);
   assert.equal(feishu.rows['new-week'].rec1.支付GMV, 0);
+});
+
+test('只补采第三个应报账号，收齐后回读跨批明细并保护人工数据', { skip: !python }, async t => {
+  const { reports, root, getFeishu, setFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  originals.set(account, makeOriginal('first.xlsx', headers, [[merchant, '测试门店', 1, 10]]));
+  originals.set(failedAccount, makeOriginal('second.xlsx', headers, [['222', '第二家', 2, 20]]));
+  originals.set(invalidAccount, makeOriginal('third.xlsx', headers, [['333', '第三家', 3, 30]]));
+  originals.set(temporaryAccount, makeOriginal('temporary.xlsx', headers, [['444', '临时门店', 4, 40]]));
+  await reports.configureRoster({ base, ids: [account, failedAccount, invalidAccount] });
+  const before = await getFeishu();
+  before.rows.existing.historical = { 商家ID: '999', 商家名称: '历史导入', 统计区间: range, 支付GMV: 199 };
+  await setFeishu(before);
+
+  const first = await reports.run({ base, start, end, ids: [account, failedAccount, temporaryAccount] }, root);
+  assert.equal(first.result.detailSync.status, 'verified');
+  assert.equal(first.completion.complete, false);
+  assert.deepEqual(first.completion.missingAccounts.map(({ id }) => id), [invalidAccount]);
+  let feishu = await getFeishu();
+  feishu.rows.existing.rec1.支付GMV = 999;
+  feishu.ignoreGmv = true;
+  await setFeishu(feishu);
+  const second = await reports.run({ base, start, end, ids: [invalidAccount] }, root);
+  assert.equal(second.completion.complete, true);
+  assert.deepEqual(second.completion.originals.map(({ id, batchId }) => [id, batchId]),
+    [[account, first.id], [failedAccount, first.id], [invalidAccount, second.id]]);
+  assert.equal(second.completion.detailSync.status, 'recoverable');
+  assert.match(second.result.error, /回读.*支付GMV/);
+  feishu = await getFeishu();
+  assert.ok(Object.values(feishu.rows.existing).some(row => row.商家ID === '333' && row.支付GMV === 30));
+  await setFeishu({ ...feishu, ignoreGmv: false });
+
+  const recovered = await reports.resume({ id: second.id });
+  assert.deepEqual(recovered.completion.detailSync, { status: 'verified', table: 'existing', verifiedRows: 3 });
+  feishu = await getFeishu();
+  assert.equal(feishu.rows.existing.rec1.支付GMV, 10);
+  assert.equal(feishu.rows.existing.rec1.人工, '保留');
+  assert.equal(feishu.rows.existing.historical.支付GMV, 199);
+  assert.ok(Object.values(feishu.rows.existing).some(row => row.商家ID === '444' && row.支付GMV === 40));
+  assert.equal(feishu.rows.summary.rec1.支付GMV, 99);
+  assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
+  const update = feishu.requests.findLastIndex(({ command }) => command === 'record-batch-update');
+  assert.ok(update >= 0 && feishu.requests.slice(update + 1).some(
+    ({ command, table }) => command === 'record-list' && table === 'existing'));
+});
+
+test('恢复旧批仍选择同日较新原件，原件损坏时回退较早合格原件', { skip: !python }, async t => {
+  const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00.010Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  originals.set(account, makeOriginal('older.xlsx', headers, [[merchant, '测试门店', 1, 10]]));
+  await reports.configureRoster({ base, ids: [account] });
+  const older = await reports.run({ base, start, end, ids: [account] }, root);
+  t.mock.timers.tick(10);
+  const newerFile = makeOriginal('newer.xlsx', headers, [[merchant, '测试门店', 1, 20]]);
+  originals.set(account, newerFile);
+  const newer = await reports.run({ base, start, end, ids: [account] }, root);
+  const recovered = await reports.resume({ id: older.id });
+  assert.deepEqual(recovered.completion.originals.map(({ batchId, collectedAt }) => [batchId, collectedAt]),
+    [[newer.id, '2026-12-11T03:00:00.020Z']]);
+  assert.equal((await getFeishu()).rows.existing.rec1.支付GMV, 20);
+  assert.equal(recovered.completion.detailSync.status, 'verified');
+
+  await writeFile(newerFile.file, 'changed');
+  const invalidated = await reports.latest(newer.id);
+  assert.equal(invalidated.completion.originals[0].batchId, older.id);
+  assert.equal(invalidated.completion.detailSync.status, 'not-synced');
+  const fallback = await reports.resume({ id: newer.id });
+  assert.equal(fallback.completion.originals[0].batchId, older.id);
+  assert.equal(fallback.completion.detailSync.status, 'verified');
+  const feishu = await getFeishu();
+  assert.equal(feishu.rows.existing.rec1.支付GMV, 10);
+  assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
+});
+
+test('仅接纳同 Base 同区间原件，名单修订只接纳当时显式复核通过的旧原件', { skip: !python }, async t => {
+  const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  originals.set(account, makeOriginal('kept.xlsx', headers, [[merchant, '测试门店', 1, 10]]));
+  const restorable = makeOriginal('restorable.xlsx', headers, [['222', '第二家', 2, 20]]);
+  const originalBytes = await readFile(restorable.file);
+  originals.set(failedAccount, restorable);
+  originals.set(invalidAccount, makeOriginal('zero-elsewhere.xlsx', headers, []));
+  const ids = [account, failedAccount, invalidAccount];
+  await reports.configureRoster({ base, ids });
+  const first = await reports.run({ base, start, end, ids: [account, failedAccount] }, root);
+  await reports.configureRoster({ base: otherBase, ids: [invalidAccount] });
+  for (const scope of [{ base: otherBase, start, end }, { base, start: '2026-11-27', end: '2026-12-03' }]) {
+    const elsewhere = await reports.run({ ...scope, ids: [invalidAccount] }, root);
+    const confirmed = await reports.confirmZero({ id: elsewhere.id, account: invalidAccount,
+      version: elsewhere.roster.version, originalToken: elsewhere.roster.accounts.find(item => item.id === invalidAccount).originalToken });
+    assert.ok(confirmed.completion.originals.some(item => item.id === invalidAccount));
+  }
+  assert.deepEqual((await reports.latest(first.id)).completion.missingAccounts.map(({ id }) => id), [invalidAccount]);
+
+  await writeFile(restorable.file, 'changed before revision');
+  await reports.reviseRoster({ base, start, end, ids: [account, failedAccount], version: first.roster.version, confirmed: true });
+  await writeFile(restorable.file, originalBytes);
+  const revised = await reports.latest(first.id);
+  assert.deepEqual(revised.completion.originals.map(({ id }) => id), [account]);
+  assert.deepEqual(revised.completion.missingAccounts.map(({ id }) => id), [failedAccount]);
+  const replacement = await reports.run({ base, start, end, ids: [failedAccount] }, root);
+  assert.deepEqual(replacement.completion.originals.map(({ batchId }) => batchId), [first.id, replacement.id]);
+  assert.equal(replacement.completion.detailSync.status, 'verified');
+  assert.deepEqual((await getFeishu()).requests.filter(({ table }) => table === 'summary'), []);
+});
+
+test('应报来源冲突时同步无争议明细，并保留本批原有明细选源入口', { skip: !python }, async t => {
+  const { reports, root, getFeishu, originals, makeOriginal } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
+  const headers = ['商家ID', '商家名称', ...rawMetrics];
+  originals.set(account, makeOriginal('conflict-first.xlsx', headers, [[merchant, '测试门店', 1, 10]]));
+  originals.set(failedAccount, makeOriginal('conflict-second.xlsx', headers,
+    [[merchant, '测试门店', 1, 20], ['222', '第二家', 2, 30]]));
+  const ids = [account, failedAccount];
+  await reports.configureRoster({ base, ids });
+  await reports.run({ base, start, end, ids: [account] }, root);
+  t.mock.timers.tick(10);
+  const supplement = await reports.run({ base, start, end, ids: [failedAccount] }, root);
+  assert.equal(supplement.completion.detailSync.status, 'blocked-conflicts');
+  assert.equal(supplement.result.detailSync.verifiedRows, 1);
+  let feishu = await getFeishu();
+  assert.equal(feishu.rows.existing.rec1.支付GMV, 10);
+  assert.ok(Object.values(feishu.rows.existing).some(row => row.商家ID === '222' && row.支付GMV === 30));
+
+  t.mock.timers.tick(10);
+  const sameBatch = await reports.run({ base, start, end, ids }, root);
+  assert.deepEqual(sameBatch.result.conflicts.map(({ merchant }) => merchant), ['1234567890123456789']);
+  const chosen = await reports.resume({ id: sameBatch.id, choices: { [merchant]: failedAccount } });
+  assert.equal(chosen.result.detailSync.status, 'verified');
+  assert.equal(chosen.completion.detailSync.status, 'blocked-conflicts');
+  feishu = await getFeishu();
+  assert.equal(feishu.rows.existing.rec1.支付GMV, 20);
+  assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
 });

@@ -1,6 +1,9 @@
 import re
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
 from openpyxl import load_workbook
 
 
@@ -22,6 +25,13 @@ FIELDS = {
     "获客卡专享价支付GMV", "扫码门店数", "是否配置获客卡专享价", "视频种草支付GMV",
     "达人预估佣金（视频种草成交）", "扫码支付GMV",
 }
+
+
+def read_original(original, *, summary=False):
+    data = Path(original["file"]).read_bytes()
+    if sha256(data).hexdigest() != original["hash"]:
+        raise ValueError("导出原件已变更")
+    return read_export(BytesIO(data), original["count"], summary=summary)
 
 
 def read_export(path, expected, *, summary=False, verify_metrics=False):

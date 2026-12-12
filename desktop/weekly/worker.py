@@ -5,8 +5,8 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from feishu import Base, save, sync
-from workbook import merge_exports, read_export
+from feishu import BEIJING, Base, collection_time, save, sync
+from workbook import merge_exports, read_export, read_original
 
 
 def emit(kind, **data):
@@ -168,30 +168,66 @@ def process(job):
     journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
     if journal.get("job") != job["id"]:
         journal.update(job=job["id"], added=0, updated=0)
+    required_exports, invalid_required, collection_days, account_days = {}, {}, {}, {}
+    originals = job.get("originals", [])
+    for original in originals:
+        account = original["id"]
+        try:
+            rows = read_original(original, summary=True)
+        except Exception:
+            invalid_required[account] = "应报原件已变更或无法重新核验"
+            continue
+        required_exports[account] = rows
+        day = collection_time(original["collectedAt"]).astimezone(BEIJING).date().isoformat()
+        account_days[account] = day
+        for merchant in rows:
+            collection_days[merchant] = max(day, collection_days.get(merchant, day))
+    required_ready, required_conflicts = merge_exports(required_exports, {})
+    required_accounts = {original["id"] for original in originals}
     exports, invalid = {}, {}
     for item in job["files"]:
+        if item["id"] in required_accounts:
+            continue
         try:
-            original = Path(item["file"]).read_bytes()
-            if sha256(original).hexdigest() != item["hash"]:
-                raise ValueError("导出原件已变更")
-            exports[item["id"]] = read_export(BytesIO(original), item["count"])
+            exports[item["id"]] = {merchant: row for merchant, row in read_original(item).items()
+                                   if merchant not in collection_days}
         except ValueError as error:
             invalid[item["id"]] = str(error)[:220]
         except Exception:
             invalid[item["id"]] = "无法读取导出原件"
     ready, conflicts = merge_exports(exports, job["choices"])
+    ready.update(required_ready)
+    current_accounts = {original["id"] for original in originals if original["batchId"] == job["id"]}
+    for conflict in required_conflicts:
+        if conflict["sources"].keys() <= current_accounts:
+            merchant = conflict["merchant"]
+            chosen = job["choices"].get(merchant)
+            if chosen in conflict["sources"]:
+                ready[merchant] = required_exports[chosen][merchant]
+                collection_days[merchant] = account_days[chosen]
+            else:
+                conflicts.append(conflict)
     totals = {"conflicts": conflicts, "unique": len(ready) + len(conflicts), "added": 0, "updated": 0,
-              "detailSync": {"status": "not-synced"}}
+              "detailSync": {"status": "not-synced"}, "requiredDetailSync": {"status": "not-synced"}}
     if ready:
         try:
-            totals["detailSync"] = sync(Base(job["base"]), ready, job, journal, lambda: save(journal_path, journal))
+            totals["detailSync"] = sync(Base(job["base"]), ready, job, journal, lambda: save(journal_path, journal),
+                                        collection_days)
         except Exception as error:
             totals["detailSync"] = {"status": "recoverable"}
             totals["error"] = str(error) if isinstance(error, ValueError) else "飞书同步未完成，请核对回执后恢复"
+    if invalid_required or (required_ready and totals["detailSync"]["status"] == "recoverable"):
+        totals["requiredDetailSync"] = {"status": "recoverable"}
+    elif required_conflicts:
+        totals["requiredDetailSync"] = {"status": "blocked-conflicts", "conflicts": len(required_conflicts)}
+    elif required_ready:
+        totals["requiredDetailSync"] = {**totals["detailSync"], "verifiedRows": len(required_ready)}
     if invalid:
         totals["invalidFiles"] = invalid
-        if not exports:
-            totals.update(detailSync={"status": "recoverable"}, error="无法核验本批导出原件")
+    if invalid_required:
+        totals["invalidOriginals"] = invalid_required
+    if (invalid or invalid_required) and not (exports or required_exports):
+        totals.update(detailSync={"status": "recoverable"}, error="无法核验导出原件")
     totals.update(added=journal.get("added", 0), updated=journal.get("updated", 0))
     return totals
 

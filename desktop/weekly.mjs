@@ -222,6 +222,23 @@ function completeWeek(start, end, window = publicationWindow()) {
 
 const rosterKey = base => `weekly-roster:${base}`;
 const snapshotKey = ({ base, start, end }) => `weekly-roster:${base}:${start}:${end}`;
+const detailKey = job => `${snapshotKey(job)}:detail`;
+const evidenceTokens = originals => originals.map(({ originalToken }) => originalToken);
+const sameWeek = (left, right) => left.base === right.base && left.start === right.start && left.end === right.end;
+
+function originalEvidence(job, file) {
+  if (!job.rosterVersion || !file?.hash || file.error || file.summaryError !== null ||
+      !Number.isInteger(file.count) || file.count < 0 || !Number.isFinite(Date.parse(file.collectedAt))) return null;
+  const { id, file: path, hash, count, collectedAt } = file;
+  const originalToken = createHash('sha256').update(JSON.stringify(
+    [job.base, job.start, job.end, job.id, id, path, hash, collectedAt],
+  )).digest('hex');
+  return { id, file: path, hash, count, collectedAt, batchId: job.id, originalToken };
+}
+
+function belongsToRoster(job, snapshot, original) {
+  return job.rosterVersion === snapshot.version || snapshot.revalidatedOriginals?.includes(original.originalToken);
+}
 
 export class WeeklyReports {
   constructor(accounts, browser, storage, stateDir, { collect = downloadAccount } = {}) {
@@ -242,8 +259,11 @@ export class WeeklyReports {
     const { files, start, end, id, accounts, result, root, base } = job;
     const window = publicationWindow();
     const eligible = start === window.start && end === window.end;
-    const roster = await this.batchRoster(job);
-    return { files, start, end, id, accounts, result, root, base, roster, publicationWindow: { ...window, eligible } };
+    const snapshot = await this.storage.read(snapshotKey(job));
+    const roster = await this.batchRoster(job, snapshot);
+    const completion = await this.weekCompletion(job, snapshot, roster);
+    return { files, start, end, id, accounts, result, root, base, roster, completion,
+      publicationWindow: { ...window, eligible } };
   }
 
   async rosterAccounts(ids, previous = []) {
@@ -305,26 +325,37 @@ export class WeeklyReports {
       const accounts = await this.rosterAccounts(ids, snapshot.accounts);
       if (accounts.length === snapshot.accounts.length &&
           accounts.every(member => snapshot.accounts.some(item => item.id === member.id))) return snapshot;
-      const revised = { ...snapshot, accounts, version: randomUUID(), revisedAt: new Date().toISOString() };
+      const revalidatedOriginals = [];
+      for (const batch of await this.weekBatches({ base, start, end })) {
+        for (const file of batch.files) {
+          const original = originalEvidence(batch, file);
+          if (original && accounts.some(member => member.id === file.id) && await originalMatches(file)) {
+            revalidatedOriginals.push(original.originalToken);
+          }
+        }
+      }
+      const revised = { ...snapshot, accounts, version: randomUUID(), revisedAt: new Date().toISOString(),
+        revalidatedOriginals };
       await this.storage.write(key, revised);
       return revised;
     });
   }
 
-  async batchRoster(job) {
-    const snapshot = await this.storage.read(snapshotKey(job));
+  async batchRoster(job, snapshot) {
     if (!snapshot) return null;
     const cards = await this.accounts.list();
     const accounts = await Promise.all(snapshot.accounts.map(async member => {
       const card = cards.find(item => item.id === member.id);
       const file = job.files.find(item => item.id === member.id);
       const selected = job.accounts.some(item => item.id === member.id);
-      if (job.rosterVersion && file?.collectedAt && file.hash && !file.error && file.summaryError === null) {
+      const original = originalEvidence(job, file);
+      if (original) {
         if (!await originalMatches(file)) return { ...member, status: 'raw-invalid', reason: '导出原件已变更或无法读取' };
+        if (!belongsToRoster(job, snapshot, original)) {
+          return { ...member, status: 'raw-invalid', reason: '该原件未按冻结名单核验' };
+        }
         if (file.count > 0) return { ...member, status: 'reported' };
-        const originalToken = createHash('sha256').update(JSON.stringify(
-          [job.base, job.start, job.end, job.id, file.id, file.file, file.hash, file.collectedAt],
-        )).digest('hex');
+        const { originalToken } = original;
         return { ...member, status: file.zeroConfirmation === originalToken ? 'reported' : 'zero-unconfirmed', originalToken };
       }
       if (file?.failure === 'login-unavailable' || (!file && card?.status !== 'ready')) {
@@ -333,7 +364,51 @@ export class WeeklyReports {
       if (!selected) return { ...member, status: 'omitted' };
       return { ...member, status: 'raw-invalid', reason: file?.error || file?.summaryError || '没有已核验的原件' };
     }));
-    return { ...snapshot, accounts };
+    const { revalidatedOriginals, ...roster } = snapshot;
+    return { ...roster, accounts };
+  }
+
+  async weekBatches(scope) {
+    const history = (await this.history()).filter(item => sameWeek(item, scope));
+    const batches = await Promise.all(history.map(async ({ id }) => {
+      try { return await this.storage.read(`weekly-batch:${id}`); }
+      catch (error) {
+        if (error.code !== 'SECURE_STORE_CORRUPT') throw error;
+        return null;
+      }
+    }));
+    return batches.filter((batch, index) => batch?.id === history[index].id && sameWeek(batch, scope));
+  }
+
+  async weekCompletion(job, snapshot, roster) {
+    if (!snapshot) return null;
+    const batches = await this.weekBatches(job);
+    if (!batches.some(batch => batch.id === job.id)) batches.push(job);
+    const originals = [];
+    const missingAccounts = [];
+    for (const member of roster.accounts) {
+      const candidates = batches.flatMap(batch => {
+        const file = batch.files.find(item => item.id === member.id);
+        const original = originalEvidence(batch, file);
+        return original && belongsToRoster(batch, snapshot, original) &&
+          (original.count > 0 || file.zeroConfirmation === original.originalToken) ? [original] : [];
+      }).sort((left, right) => Date.parse(right.collectedAt) - Date.parse(left.collectedAt));
+      let selected;
+      for (const original of candidates) {
+        if (await originalMatches(original)) {
+          selected = original;
+          break;
+        }
+      }
+      if (selected) originals.push(selected);
+      else missingAccounts.push(member);
+    }
+    const complete = roster.accounts.length > 0 && missingAccounts.length === 0;
+    const receipt = complete ? await this.storage.read(detailKey(job)) : null;
+    const matches = receipt?.version === snapshot.version &&
+      JSON.stringify(receipt.tokens) === JSON.stringify(evidenceTokens(originals));
+    return { base: job.base, start: job.start, end: job.end, rosterVersion: snapshot.version,
+      complete, originals, missingAccounts, detailSync: matches ? receipt.detailSync : { status: 'not-synced' } };
   }
 
   async confirmZero({ id, account, version, originalToken }) {
@@ -342,7 +417,7 @@ export class WeeklyReports {
       const accountId = assertAccountId(account);
       const job = await this.storage.read(`weekly-batch:${batchId}`);
       if (!job || job.id !== batchId) throw new WeeklyError('批次已改变，请刷新');
-      const roster = await this.batchRoster(job);
+      const roster = await this.batchRoster(job, await this.storage.read(snapshotKey(job)));
       if (!roster || roster.version !== version) throw new WeeklyError('应报名单已改变，请刷新');
       const member = roster.accounts.find(item => item.id === accountId);
       if (!member?.originalToken || member.originalToken !== originalToken) {
@@ -431,17 +506,31 @@ export class WeeklyReports {
 
   async upload(job, confirmedMissing = false) {
     const files = job.files.filter(item => item.hash && !item.error);
-    if (files.length) {
+    const snapshot = await this.storage.read(snapshotKey(job));
+    const completion = await this.weekCompletion(job, snapshot, await this.batchRoster(job, snapshot));
+    const originals = completion?.originals || [];
+    if (files.length || originals.length) {
       const key = createHash('sha256').update(`${job.base}/${job.start}/${job.end}`).digest('hex');
       const journal = join(this.stateDir, `${key}.json`);
       await mkdir(dirname(journal), { recursive: true });
       job.result = { conflicts: [], unique: 0, added: 0, updated: 0, ...job.result,
         error: undefined, detailSync: { status: 'recoverable' } };
       await this.save(job);
+      if (snapshot) await this.storage.write(detailKey(job), null);
+      let detailSync = { status: 'recoverable' };
       try {
-        job.result = await worker({ ...job, files, journal, confirmedMissing, mode: 'sync' }, null, 1_800_000);
+        const { requiredDetailSync, ...result } = await worker(
+          { ...job, files, originals, journal, confirmedMissing, mode: 'sync' }, null, 1_800_000,
+        );
+        job.result = result;
+        detailSync = requiredDetailSync;
       } catch (error) {
         job.result.error = error.message;
+      }
+      if (completion?.complete) {
+        await this.storage.write(detailKey(job), {
+          version: completion.rosterVersion, tokens: evidenceTokens(originals), detailSync,
+        });
       }
     }
     await this.save(job);

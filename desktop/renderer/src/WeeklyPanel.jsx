@@ -9,6 +9,12 @@ const rosterStatus = {
   'raw-invalid': '缺报 · 原件未通过核验',
   'zero-unconfirmed': '缺报 · 页面和原件均为零家，待人工确认',
 };
+const weekDetailStatus = {
+  verified: '应报明细已回读核验',
+  recoverable: '应报明细待恢复',
+  'blocked-conflicts': '应报明细有跨账号冲突待处理',
+  'not-synced': '应报明细尚未完成回读核验',
+};
 
 export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOver }) {
   const [ids, setIds] = useState([]);
@@ -60,6 +66,9 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
     } finally { setBusy(false); }
   }
   const label = id => job?.accounts.find(account => account.id === id)?.displayName || id;
+  const completion = job?.completion;
+  const canSupplement = completion?.missingAccounts.filter(member => accounts.some(card =>
+    card.id === member.id && card.platform === 'linke' && card.status === 'ready'));
   const rosterOptions = members => [...new Map([
     ...(members || []), ...accounts.filter(card => card.platform === 'linke'),
   ].map(({ id, displayName }) => [id, { value: id, label: displayName }])).values()];
@@ -117,6 +126,18 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
         <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
           {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
+        {completion && <fieldset><legend>本期跨批应报核验</legend>
+          <p>已收齐 {completion.originals.length} / {job.roster.accounts.length} 个应报账号
+            {completion.complete && ` · ${weekDetailStatus[completion.detailSync.status]}`}</p>
+          {!!completion.missingAccounts.length && <p>缺报账号 {completion.missingAccounts.map(member => member.displayName).join('、')}</p>}
+          {!!canSupplement.length && <Button disabled={rosterBusy} onClick={() => {
+            setIds(canSupplement.map(member => member.id));
+            setBase(job.base);
+            setStart(job.start);
+            setEnd(job.end);
+            setRoster(null);
+          }}>选中可补采的缺报账号</Button>}
+        </fieldset>}
         {job.roster && <fieldset><legend>本批应报核验</legend>
           {!job.roster.accounts.length && <p>该统计周冻结的应报名单为空。</p>}
           {job.roster.accounts.map(member => <p key={member.id}>
@@ -146,7 +167,8 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
           <Select aria-label={`选择商家 ${row.merchant} 的来源`} placeholder="选择采用的账号" style={{ minWidth: 180 }}
             options={Object.keys(row.sources).map(id => ({ value: id, label: label(id) }))} value={choices[row.merchant]}
             onChange={id => setChoices(previous => ({ ...previous, [row.merchant]: id }))} /></fieldset>)}
-        <Button disabled={rosterBusy || !job.files.some(file => file.hash)} onClick={() => run(true)}>从本批原件恢复同步</Button>
+        <Button disabled={rosterBusy || (!job.files.some(file => file.hash) && !completion?.originals.length)}
+          onClick={() => run(true)}>恢复明细同步</Button>
         {job.result?.error?.startsWith('上次新增回执不确定') &&
           <Popconfirm title="已在飞书确认上一批写入结束？应用将重新读取目标表，补传仍缺少的商家。" onConfirm={() => run(true, true)}>
             <Button disabled={rosterBusy}>已核对飞书，补传缺行</Button>

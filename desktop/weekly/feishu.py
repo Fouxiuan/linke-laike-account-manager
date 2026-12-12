@@ -108,10 +108,10 @@ def target_table(base, start, end, journal, checkpoint):
     return table
 
 
-def sync(base, ready, job, journal, checkpoint):
+def sync(base, ready, job, journal, checkpoint, collection_days=None):
     start, end = map(date.fromisoformat, [job["start"], job["end"]])
     table = target_table(base, start, end, journal, checkpoint)
-    sync_rows(base, table, ready, job, journal, checkpoint)
+    sync_rows(base, table, ready, job, journal, checkpoint, collection_days)
     return {"status": "verified", "table": table, "verifiedRows": len(ready)}
 
 
@@ -142,7 +142,7 @@ def same_cell(field, actual, intended):
     return not isinstance(actual, bool) and actual == intended
 
 
-def sync_rows(base, table, ready, job, journal, checkpoint):
+def sync_rows(base, table, ready, job, journal, checkpoint, collection_days=None):
     end = date.fromisoformat(job["end"])
     period = f"{job['start']}至{end}"
     schema = {field["name"]: field for field in base.call("field-list", "--table-id", table)["fields"]}
@@ -183,6 +183,7 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
         base.call("field-update", "--table-id", table, "--field-id", operator["id"], "--yes", "--i-have-read-guide",
                   body={**writable, "select": month})
     creates, updates, expected = [], {}, {}
+    collection_days = collection_days or {}
     for merchant, row in ready.items():
         record, old = existing.get(merchant, (None, {}))
         source = old.get("数据来源") or ""
@@ -193,8 +194,9 @@ def sync_rows(base, table, ready, job, journal, checkpoint):
                                                      and value.strip() in ("", "-"))}
         values.update({"统计区间": period, "数据来源": source if "林客" in source.split("+") else "+".join(filter(None, [source, "林客"]))})
         timestamp = collection_time(old.get("采集日期"))
-        values["采集日期"] = (old["采集日期"] if timestamp and timestamp.astimezone(BEIJING).date().isoformat() == job["collected"]
-                            else job["collected"] + "T00:00:00+08:00")
+        collected = collection_days.get(merchant, job["collected"])
+        values["采集日期"] = (old["采集日期"] if timestamp and timestamp.astimezone(BEIJING).date().isoformat() == collected
+                            else collected + "T00:00:00+08:00")
         expected[merchant] = values
         if record:
             delta = {key: value for key, value in values.items() if not same_cell(key, old.get(key), value)}
