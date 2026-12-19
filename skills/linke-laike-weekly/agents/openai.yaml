@@ -1,0 +1,4 @@
+interface:
+  display_name: "林客来客周五采集"
+  short_description: "复用项目登录态，按门店汇总周报、智能创作与商品并回读飞书"
+  default_prompt: "使用 $linke-laike-weekly 核实本周采集进度、目标表和发布状态。"

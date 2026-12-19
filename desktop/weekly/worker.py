@@ -30,8 +30,6 @@ async def export(job):
     connection = SimpleNamespace(cdp_client=SimpleNamespace(send=SimpleNamespace(Runtime=runtime)))
     page = Page(connection, target_id=job["account"], session_id=job["account"])
     script = Path(__file__).with_name("page.js").read_text(encoding="utf-8")
-    dates = [job["start"], job["end"]]
-
     async def act(action, args):
         if action == "files":
             listing = request("records")
@@ -44,7 +42,7 @@ async def export(job):
             return None
         try:
             return json.loads(value)
-        except json.JSONDecodeError:
+        except (TypeError, json.JSONDecodeError):
             return value
 
     async def until(action, args, message, attempts=30):
@@ -88,6 +86,91 @@ async def export(job):
                     break
             await asyncio.sleep(0.5)
 
+    if job.get("cooperation"):
+        request("cooperationStage", stage="核对服务中合作")
+        count = await act("cooperationCount", None)
+        if count is None:
+            await click("合作管理")
+            saw_tab = False
+            for attempt in range(150):
+                if not saw_tab and await act("cooperationTab", None):
+                    saw_tab = True
+                if saw_tab and (count := await act("cooperationCount", None)) is not None:
+                    break
+                if attempt == 30:
+                    request("reload")
+                    saw_tab = False
+                await asyncio.sleep(0.5)
+            else:
+                raise ValueError("无法确认服务中合作数，页面可能尚未加载")
+        if await act("has", "重置筛选"):
+            await click("重置筛选")
+            count = await until("cooperationCount", None, "重置后无法核对服务中合作数", 90)
+        refreshed = []
+        for _ in range(8):
+            refreshed.append(await until("cooperationCount", None, "无法核对刷新后的服务中合作数"))
+            await asyncio.sleep(0.5)
+        if len(set(refreshed[-4:])) != 1:
+            raise ValueError("服务中合作数未稳定")
+        count = refreshed[-1]
+        if count == 0:
+            raise ValueError("服务中合作数为零，需人工核实后再导出")
+        request("cooperationStage", stage="核对历史导出记录")
+
+        async def open_cooperation_records():
+            for _ in range(30):
+                if await act("cooperationRecordsOpen", None):
+                    break
+                await act("click", "批量导出记录")
+                await asyncio.sleep(0.5)
+            else:
+                raise ValueError("合作批量导出记录未打开")
+            await act("redraw", None)
+
+        async def close_cooperation_records():
+            await until("closeCooperationRecords", None, "无法关闭合作批量导出记录")
+            for _ in range(20):
+                if not await act("cooperationRecordsOpen", None):
+                    return
+                await asyncio.sleep(0.25)
+            request("escapeCooperationRecords")
+            for _ in range(20):
+                if not await act("cooperationRecordsOpen", None):
+                    return
+                await asyncio.sleep(0.25)
+            raise ValueError("合作批量导出记录仍打开")
+
+        await open_cooperation_records()
+        before = {(row["name"], row["timestamp"]) for row in await until(
+            "cooperationFiles", None, "无法读取合作批量导出记录")}
+        request("cooperationStage", stage="已读取旧导出记录")
+        await close_cooperation_records()
+        if await until("cooperationCount", None, "导出前无法重新核对合作数") != count:
+            raise ValueError("导出前服务中合作数发生变化")
+        request("verify")
+        request("markCooperationExport")
+        request("cooperationStage", stage="准备提交本次导出")
+        await click("批量导出")
+        await until("confirmCooperationExport", None, "无法确认导出服务中合作列表所有数据")
+        request("cooperationStage", stage="等待本次导出文件")
+        for attempt in range(120):
+            await open_cooperation_records()
+            files = await act("cooperationFiles", None) or []
+            candidates = [row for row in files if (row["name"], row["timestamp"]) not in before]
+            if len(candidates) > 1:
+                raise ValueError("出现多个新合作导出文件，无法确认本次原件")
+            if candidates and candidates[0]["status"] == "生成成功":
+                row = candidates[0]
+                request("verify")
+                request("arm", filename=row["name"], count=count)
+                await until("cooperationDownload", row, "无法下载本次服务中合作原件")
+                return {"count": count, "file": request("download")}
+            if attempt % 6 == 5:
+                await close_cooperation_records()
+            await asyncio.sleep(1)
+        raise ValueError("等待新的服务中合作原件超时")
+
+    dates = [job["start"], job["end"]]
     for label in ("商家数据", "商家明细", "全部商家"):
         await click(label)
     if await until("selectedDates", None, "无法回读林客当前统计区间") != dates:
@@ -111,9 +194,11 @@ async def export(job):
             await asyncio.sleep(0.4)
         else:
             raise ValueError("林客尚未返回所选区间的商家列表")
-    count = await stable_count()
     if job.get("checkPeriod"):
-        return {"count": count, "start": dates[0], "end": dates[1]}
+        return {"count": await stable_count(), "start": dates[0], "end": dates[1]}
+    if not job.get("knownFile"):
+        await until("ensureExportColumns", None, "未能确认「自定义列表」已全选，本次未提交导出", 125)
+    count = await stable_count()
     await open_records()
     try:
         before = set(await until("files", None, "无法读取导出记录"))
@@ -128,7 +213,7 @@ async def export(job):
     if not job.get("knownFile"):
         request("verify")
         request("resetRecords")
-        await click("导出明细")
+        await until("exportDetails", None, "无法在「自定义列表」全选状态下提交导出")
         if await act("has", "确认导出"):
             await click("确认导出")
     await asyncio.sleep(1)
@@ -151,6 +236,9 @@ async def export(job):
 
 
 def process(job):
+    if job["mode"] == "combine-cooperation":
+        from cooperation import export_combined
+        return export_combined(job)
     if job["mode"] in ("preview-summary", "publish-summary", "resume-summary"):
         from publication import publication
         return publication(Base(job["base"]), job, request)
@@ -242,10 +330,15 @@ def merge(job):
               "detailSync": {"status": "not-synced"}, "requiredDetailSync": {"status": "not-synced"}}
     if decision["rejected"]:
         totals["choiceError"] = "以下商家的来源已改变或选择无效，请重新确认：" + "、".join(decision["rejected"])
-    if ready:
+    if ready or conflicts or any((*required_exports.values(), *exports.values())):
+        unresolved = {}
+        for conflict in conflicts:
+            merchant = conflict["merchant"]
+            group = required_exports if conflict["scope"] == "required" else exports
+            unresolved[merchant] = [group[account][merchant].get("商家名称") for account in conflict["sources"]]
         try:
             totals["detailSync"] = sync(Base(job["base"]), ready, job, journal, lambda: save(journal_path, journal),
-                                        collection_days)
+                                        collection_days, required_ready.keys(), unresolved)
         except Exception as error:
             totals["detailSync"] = {"status": "recoverable"}
             totals["error"] = str(error) if isinstance(error, ValueError) else "飞书同步未完成，请核对回执后恢复"
@@ -254,7 +347,8 @@ def merge(job):
     elif required_conflicts:
         totals["requiredDetailSync"] = {"status": "blocked-conflicts", "conflicts": len(required_conflicts)}
     elif required_ready:
-        totals["requiredDetailSync"] = {**totals["detailSync"], "verifiedRows": len(required_ready)}
+        detail = totals["detailSync"]
+        totals["requiredDetailSync"] = {**detail, "verifiedRows": detail.get("requiredVerifiedRows", len(required_ready))}
     if invalid:
         totals["invalidFiles"] = invalid
     if invalid and not (exports or required_exports):

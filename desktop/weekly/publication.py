@@ -81,23 +81,32 @@ def update_rows(base, table, rows):
 
 
 def remaining(base, state):
-    actual = dict(base.records(state["scope"]["summaryTable"], MANAGED))
+    fields = state.get("managedSchema", {}).keys() if state.get("creatableFields") else MANAGED
+    actual = {}
+    names = list(fields)
+    for offset in range(0, len(names), 40):
+        part = dict(base.records(state["scope"]["summaryTable"], names[offset:offset + 40]))
+        if offset and actual.keys() != part.keys():
+            raise ValueError("分列回读期间汇总记录发生变化")
+        for record, values in part.items():
+            actual.setdefault(record, {}).update(values)
     expected = {row["recordId"]: row["fields"] for row in state["expectedRows"] if row["recordId"]}
     if expected.keys() - actual.keys():
         raise ValueError("汇总回读缺少原记录")
     creates = state["patch"]["creates"]
     submitted = state.get("submitted", 0)
-    additions = {(row.get(STORE_ID), row[SUMMARY_NAME]): index for index, row in enumerate(creates[:submitted])}
+    key_field = "门店名字" if state.get("creatableFields") and SUMMARY_NAME not in names else SUMMARY_NAME
+    additions = {(row.get(STORE_ID), row[key_field]): index for index, row in enumerate(creates[:submitted])}
     allowed = dict(state["patch"]["updates"])
     for record in actual.keys() - expected.keys():
         row = actual[record]
-        index = additions.pop((row.get(STORE_ID), row.get(SUMMARY_NAME)), None)
+        index = additions.pop((row.get(STORE_ID), row.get(key_field)), None)
         if index is None:
             raise ValueError("汇总回读出现未确认的记录")
         expected[record] = allowed[record] = creates[index]
     updates = {}
     for record, fields in expected.items():
-        for key in MANAGED:
+        for key in names:
             if key not in actual[record]:
                 raise ValueError(f"汇总回读缺少字段「{key}」")
             if not same_cell(key, actual[record][key], fields.get(key)):
@@ -117,15 +126,16 @@ def summary_preflight(base, state, *, allow_missing=False, recover_field=False):
         raise ValueError("门店主表或汇总表已改变，请核对飞书")
     fields = base.call("field-list", "--table-id", scope["summaryTable"])["fields"]
     candidate = None
-    for name in MANAGED:
+    creatable = state.get("creatableFields", {PERIOD: "text", STATUS: "text"})
+    for name in state["managedSchema"]:
         expected = state["managedSchema"][name]
         matches = [field for field in fields if field["name"] == name]
         actual = matches[0] if len(matches) == 1 else None
         if (recover_field and allow_missing and expected is None and state.get("creatingField") == name
-                and name in (PERIOD, STATUS) and actual and actual.get("id") and actual.get("type") == "text"):
+                and name in creatable and actual and actual.get("id") and actual.get("type") == creatable[name]):
             candidate = actual
             continue
-        if expected is None and actual is None and allow_missing and name in (PERIOD, STATUS):
+        if expected is None and actual is None and allow_missing and name in creatable:
             if not matches:
                 continue
         if not expected or not actual or not expected.get("id") or field_identity(actual) != field_identity(expected):
@@ -149,15 +159,16 @@ def write_summary(base, state, checkpoint):
         schema[field["name"]] = field
         state.pop("creatingField")
         checkpoint()
-    for name in (PERIOD, STATUS):
+    creatable = state.get("creatableFields", {PERIOD: "text", STATUS: "text"})
+    for name, kind in creatable.items():
         if schema[name] is not None:
             continue
         pending = state.get("creatingField") == name
         state["creatingField"] = name
         checkpoint(f"汇总字段「{name}」", [name] if pending else [])
-        base.call("field-create", "--table-id", table, body={"name": name, "type": "text"})
+        base.call("field-create", "--table-id", table, body={"name": name, "type": kind})
         field = summary_preflight(base, state, allow_missing=True, recover_field=True)
-        if not field or not field.get("id") or field.get("type") != "text":
+        if not field or not field.get("id") or field.get("type") != kind:
             raise ValueError(f"汇总字段「{name}」创建回执不确定，请核对飞书")
         schema[name] = field
         state.pop("creatingField")
@@ -166,7 +177,8 @@ def write_summary(base, state, checkpoint):
     missing, changes = remaining(base, state)
     creates = state["patch"]["creates"]
     if missing:
-        labels = [creates[index][SUMMARY_NAME] + (f"（{creates[index][STORE_ID]}）" if STORE_ID in creates[index] else "")
+        labels = [(creates[index].get(SUMMARY_NAME) or creates[index]["门店名字"])
+                  + (f"（{creates[index][STORE_ID]}）" if creates[index].get(STORE_ID) else "")
                   for index in missing]
         checkpoint("汇总新增", missing, labels)
         for offset in range(0, len(missing), 200):

@@ -6,7 +6,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import test from 'node:test';
-import { WeeklyError, WeeklyReports } from '../desktop/weekly.mjs';
+import { WeeklyError, WeeklyReports, worker } from '../desktop/weekly.mjs';
 
 const pythonOverride = process.env.WEEKLY_TEST_PYTHON;
 if (pythonOverride !== undefined && !isAbsolute(pythonOverride)) {
@@ -123,6 +123,8 @@ book.save(sys.argv[1])
       receive(original);
       return original;
     },
+    collectCooperation: async () => ({ count: 0, file: null }),
+    combineCooperation: async () => ({ rows: 0 }),
   });
   const state = {
     blocks: [{ id: 'folder', name: '周数据', type: 'folder' },
@@ -136,14 +138,21 @@ book.save(sys.argv[1])
   };
   const setFeishu = value => writeFile(statePath, JSON.stringify(value));
   const getFeishu = async () => JSON.parse(await readFile(statePath, 'utf8'));
-  const useTemplate = () => {
+  const addRoster = target => {
+    target.blocks.find(block => block.id === 'master').name = '门店信息及运营进度';
+    target.fields.master.push(...['编号', '门店名字', '服务商认领id（商家id）'].filter(
+      name => !target.fields.master.some(field => field.name === name)).map(name => ({ name })));
+    Object.values(target.rows.master).forEach((row, index) => { row.编号 = String(index + 1).padStart(3, '0'); });
+    return target;
+  };
+  const useRoster = () => {
     state.blocks[1].name = '1127-1203周数据';
     state.rows.existing.rec1.统计区间 = '2026-11-27至2026-12-03';
-    return state;
+    return addRoster(state);
   };
   await setFeishu(state);
   const restart = () => new WeeklyReports(accounts, null, storage, join(root, 'checkpoints'));
-  return { reports, restart, getFeishu, setFeishu, useTemplate, root, originals, makeOriginal };
+  return { reports, restart, getFeishu, setFeishu, useRoster, addRoster, root, originals, makeOriginal };
 }
 
 async function readyPublication(t) {
@@ -163,6 +172,37 @@ async function readyPublication(t) {
   const { confirmation } = await reports.previewSummary({ id: batch.id });
   return { ...context, request: { id: batch.id, confirmation } };
 }
+
+test('仅导出合并 Excel 为每个账号采集两份原件，且不会执行飞书调用', async t => {
+  const { reports, root, makeOriginal, getFeishu } = await fixture(t);
+  const fields = ['商家ID', '商家名称', '行业', '合作模式', '类目', '归属城市', '商家分层', '跟进人', '商家经营分',
+    '支付GMV', '核销GMV', '退款GMV', '视频直接支付GMV', '直播支付GMV', '总预估佣金', '服务商预估佣金',
+    '新增商品数', '新增内容数', '是否开通出单宝', '扫码动销门店数', '扫码门店数', '扫码核销GMV', '扫码支付GMV',
+    '获客卡专享价支付GMV', '超值券支付GMV', '是否配置获客卡专享价', '是否参与超值券',
+    '达人预估佣金（视频种草成交）', '达人总预估佣金', '直播退款GMV', '直播核销GMV', '直播看播量', '直播场次数',
+    '视频退款GMV', '视频核销GMV', '视频种草支付GMV', '视频总支付GMV', '视频播放量', '视频投稿数',
+    '商家补贴', '平台补贴', '退款券数', '核销券数', '支付券数', '是否动销', '是否上团', '跟进人ID'];
+  const detail = makeOriginal('excel-only.xlsx', fields, [fields.map(field => field === '商家ID' ? merchant : field === '商家名称' ? '测试门店' : null)]);
+  const cooperation = makeOriginal('cooperation.xlsx', ['商户ID', '合作ID', '商家名称'], [[merchant, '002', '测试门店']]);
+  const calls = [];
+  reports.collect = async (_browser, card, job) => {
+    calls.push([card.id, job.start, job.end, '商家明细']);
+    return detail;
+  };
+  reports.collectCooperation = async (_browser, card, job) => {
+    assert.equal(job.cooperation, true);
+    calls.push([card.id, job.start, job.end, '服务中合作']);
+    return cooperation;
+  };
+  reports.combineCooperation = worker;
+  const batch = await reports.run({ ids: [account], start, end, excelOnly: true }, root);
+  assert.deepEqual(calls, [[account, start, end, '商家明细'], [account, start, end, '服务中合作']]);
+  assert.equal(batch.files[0].error, undefined);
+  assert.equal(batch.files[0].combined.rows, 1);
+  assert.ok(existsSync(batch.files[0].combined.file));
+  await assert.rejects(reports.resume({ id: batch.id }), /仅导出 Excel/);
+  assert.deepEqual((await getFeishu()).requests, []);
+});
 
 test('首次发布须确认预览，只更新原汇总的变更字段，回读后整期可用', async t => {
   const { reports, restart, request, getFeishu, setFeishu } = await readyPublication(t);
@@ -196,11 +236,11 @@ const publicationWrites = state => state.requests.filter(item =>
   ['summary', 'publications'].includes(item.table) && !item.command.endsWith('-list'));
 
 test('新周明细回读后自动发布，沿用远端单行记录和原汇总表', async t => {
-  const { reports, request, root, getFeishu, setFeishu } = await readyPublication(t);
+  const { reports, request, root, getFeishu, setFeishu, addRoster } = await readyPublication(t);
   const first = await reports.publishSummary(request);
   const state = await getFeishu();
   state.rows.publications = { remote: { ...state.rows.publications.rec1, 发布ID: 'other-client' } };
-  await setFeishu({ ...state, requests: [] });
+  await setFeishu({ ...addRoster(state), requests: [] });
   t.mock.timers.tick(7 * 86400000);
   const batch = await reports.run(nextWeek, root);
   assert.equal(batch.completion.detailSync.status, 'verified');
@@ -222,10 +262,10 @@ test('新周明细回读后自动发布，沿用远端单行记录和原汇总�
 });
 
 test('新周缺报、冲突、明细回读失败及远端待恢复均不写汇总，预览与历史补采不触发自动发布', async t => {
-  const { reports, request, root, getFeishu, setFeishu, originals, makeOriginal } = await readyPublication(t);
+  const { reports, request, root, getFeishu, setFeishu, originals, makeOriginal, addRoster } = await readyPublication(t);
   await reports.publishSummary(request);
   await reports.configureRoster({ base, ids: [account, failedAccount] });
-  await setFeishu({ ...await getFeishu(), requests: [] });
+  await setFeishu({ ...addRoster(await getFeishu()), requests: [] });
   t.mock.timers.tick(7 * 86400000);
   const partial = await reports.run(nextWeek, root);
   assert.equal(partial.completion.complete, false);
@@ -509,11 +549,11 @@ test('汇总行写入后替换字段 ID，最终回读拒绝标记已发布', as
 });
 
 test('跨周恢复先回读锁定结果，再自动发布同 Base 已完成明细核验的新周', async t => {
-  const { reports, restart, request, root, originals, makeOriginal, getFeishu, setFeishu } = await readyPublication(t);
+  const { reports, restart, request, root, originals, makeOriginal, getFeishu, setFeishu, addRoster } = await readyPublication(t);
   await setFeishu({ ...await getFeishu(), ignoreGmv: true });
   await assert.rejects(reports.publishSummary(request), /回读不一致/);
   const pending = await reports.publicationStatus({ base });
-  await setFeishu({ ...await getFeishu(), ignoreGmv: false, requests: [] });
+  await setFeishu({ ...addRoster(await getFeishu()), ignoreGmv: false, requests: [] });
   t.mock.timers.tick(7 * 86400000);
   originals.set(account, makeOriginal('next.xlsx', ['商家ID', '商家名称', ...rawMetrics], [[merchant, '测试门店', 95, 77]]));
   const batch = await reports.run(nextWeek, root);
@@ -915,16 +955,70 @@ test('原件行数或指标不合格时其余账号明细仍可写入并回读',
 });
 
 test('桌面恢复历史批次可更新明细，原最新汇总保持已发布值', async t => {
-  const { reports, getFeishu, setFeishu, useTemplate } = await fixture(t);
-  await setFeishu(useTemplate());
+  const { reports, getFeishu, setFeishu, useRoster } = await fixture(t);
+  await setFeishu(useRoster());
   const batch = await reports.resume({ id });
   const feishu = await getFeishu();
   assert.equal(batch.result.error, undefined);
-  assert.deepEqual(batch.result.detailSync, { status: 'verified', table: 'new-week', verifiedRows: 1 });
+  assert.equal(batch.result.detailSync.status, 'verified');
+  assert.equal(batch.result.detailSync.table, 'new-week');
+  assert.equal(batch.result.detailSync.verifiedRows, 1);
+  assert.equal(feishu.rows['new-week'].rec1.编号, '001');
   assert.equal(feishu.rows['new-week'].rec1.支付GMV, 0);
   assert.equal(feishu.rows.existing.rec1.支付GMV, 52);
   assert.equal(feishu.rows.summary.rec1.支付GMV, 99);
   assert.deepEqual(feishu.requests.filter(({ table }) => table === 'summary'), []);
+});
+
+test('三账号新周表先播种名册，再按唯一ID或店名写入全量指标', async t => {
+  const { reports, root, originals, makeOriginal, getFeishu, setFeishu, useRoster } = await fixture(t);
+  const state = useRoster();
+  state.blocks.splice(1, 1);
+  state.rows.master = {
+    rec1: { 编号: '001', 门店名字: '主表改名门店', '服务商认领id（商家id）': merchant },
+    rec2: { 编号: '002', 门店名字: '按名门店' },
+    rec3: { 编号: '003', 门店名字: '同名门店' },
+    rec4: { 编号: '004', 门店名字: '未采集' },
+    rec5: { 编号: '005', 门店名字: null },
+    rec6: { 编号: '006', 门店名字: '同名门店', '服务商认领id（商家id）': '44' },
+  };
+  await setFeishu(state);
+  const extra = ['新增内容数', '新增商品数', '直播场次数', '直播看播量', '视频投稿数', '视频播放量', '是否上团', '是否开通出单宝'];
+  const headers = ['商家ID', '商家名称', '支付GMV'];
+  originals.set(account, makeOriginal('full.xlsx', [...headers, ...extra],
+    [[merchant, '林客原名', 0, 3, 4, 5, 6, 7, 8, '是', '否']]));
+  originals.set(failedAccount, makeOriginal('name.xlsx', headers, [['22', '按名门店', 20], ['33', '同名门店', 30]]));
+  originals.set(temporaryAccount, makeOriginal('id.xlsx', headers, [['44', '同名门店', 40], ['55', '名册外', 50]]));
+  const batch = await reports.run({ base, start, end, ids: [account, failedAccount, temporaryAccount] }, root);
+  assert.equal(batch.result.error, undefined);
+  const after = await getFeishu();
+  assert.deepEqual(after.rows.master, state.rows.master);
+  assert.equal(after.fields['new-week'].length, 52);
+  const rows = Object.values(after.rows['new-week']);
+  assert.equal(rows.length, 6);
+  assert.deepEqual(rows.map(row => [row.编号, row.门店名字, row.支付GMV]), [
+    ['001', '主表改名门店', 0], ['002', '按名门店', 20], ['003', '同名门店', undefined],
+    ['004', '未采集', undefined], ['005', null, undefined], ['006', '同名门店', 40],
+  ]);
+  assert.deepEqual(extra.map(name => rows[0][name]), [3, 4, 5, 6, 7, 8, '是', '否']);
+  assert.deepEqual([batch.result.detailSync.verifiedRows, batch.result.detailSync.unmatchedRows,
+    batch.result.detailSync.skippedSources], [3, 3, 2]);
+  const [seeding] = after.requests.filter(({ command }) => command === 'record-batch-create');
+  assert.deepEqual(Object.keys(seeding.body.create_records[0]), ['编号', '门店名字', '统计区间']);
+  assert.ok(!after.requests.some(({ table }) => table === 'summary'));
+  await reports.resume({ id: batch.id });
+  assert.deepEqual((await getFeishu()).rows['new-week'], after.rows['new-week']);
+});
+
+test('名册主表存在时不自动改写同名旧格式周表', async t => {
+  const { reports, getFeishu, setFeishu, addRoster } = await fixture(t);
+  const before = addRoster(await getFeishu());
+  await setFeishu(before);
+  const batch = await reports.resume({ id });
+  assert.match(batch.result.error, /旧格式周表，本次未写入/);
+  const after = await getFeishu();
+  assert.deepEqual(after.rows, before.rows);
+  assert.ok(after.requests.every(({ command }) => command.endsWith('-list')));
 });
 
 test('桌面恢复以当下的北京时间周五零点切换发布窗口，包含跨年统计周', async t => {
@@ -966,11 +1060,11 @@ test('已有周表回执成功但回读指标不一致时显示待恢复，下�
 });
 
 test('新周表回执成功但查不到新增行时保留恢复检查点，避免重复新增', async t => {
-  const { reports, getFeishu, setFeishu, useTemplate } = await fixture(t);
-  await setFeishu({ ...useTemplate(), hideCreated: true });
+  const { reports, getFeishu, setFeishu, useRoster } = await fixture(t);
+  await setFeishu({ ...useRoster(), hideCreated: true });
   const batch = await reports.resume({ id });
   assert.equal(batch.result.detailSync?.status, 'recoverable');
-  assert.match(batch.result.error, /周表回读缺少商家/);
+  assert.match(batch.result.error, /周表回读缺少名册编号/);
 
   const stillPending = await reports.resume({ id });
   assert.equal(stillPending.result.detailSync?.status, 'recoverable');
@@ -980,22 +1074,26 @@ test('新周表回执成功但查不到新增行时保留恢复检查点，避�
   await setFeishu({ ...feishu, hideCreated: false });
 
   const recovered = await reports.resume({ id });
-  assert.deepEqual(recovered.result.detailSync, { status: 'verified', table: 'new-week', verifiedRows: 1 });
+  assert.equal(recovered.result.detailSync.status, 'verified');
+  assert.equal(recovered.result.detailSync.table, 'new-week');
+  assert.equal(recovered.result.detailSync.verifiedRows, 1);
   assert.equal(recovered.result.added, 1);
   const recoveredFeishu = await getFeishu();
   assert.equal(recoveredFeishu.requests.filter(({ command }) => command === 'record-batch-create').length, 1);
-  assert.equal(recoveredFeishu.requests.filter(({ command }) => command === 'table-copy').length, 1);
+  assert.equal(recoveredFeishu.requests.filter(({ command }) => command === 'table-create').length, 1);
 });
 
 test('新运行可为自选区间同步合格原件，另一个账号失败时仍保留明细', async t => {
-  const { reports, root, getFeishu, setFeishu, useTemplate } = await fixture(t);
-  await setFeishu(useTemplate());
+  const { reports, root, getFeishu, setFeishu, useRoster } = await fixture(t);
+  await setFeishu(useRoster());
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-11T03:00:00Z') });
   const batch = await reports.run({ ids: [account, failedAccount], start: '2026-12-05', end, base }, root);
   assert.deepEqual(batch.publicationWindow, { start, end, eligible: false });
   assert.equal(batch.files.find(item => item.id === failedAccount).error, '合成导出失败');
   assert.equal(batch.result.error, undefined);
-  assert.deepEqual(batch.result.detailSync, { status: 'verified', table: 'new-week', verifiedRows: 1 });
+  assert.equal(batch.result.detailSync.status, 'verified');
+  assert.equal(batch.result.detailSync.table, 'new-week');
+  assert.equal(batch.result.detailSync.verifiedRows, 1);
   const feishu = await getFeishu();
   assert.equal(feishu.rows['new-week'].rec1.统计区间, '2026-12-05至2026-12-10');
   assert.equal(feishu.rows['new-week'].rec1.支付GMV, 0);
@@ -1003,15 +1101,17 @@ test('新运行可为自选区间同步合格原件，另一个账号失败时�
 });
 
 test('新增提交后回执丢失，恢复时从实际周表确认已新增的商家', async t => {
-  const { reports, getFeishu, setFeishu, useTemplate } = await fixture(t);
-  await setFeishu({ ...useTemplate(), loseCreateAck: true });
+  const { reports, getFeishu, setFeishu, useRoster } = await fixture(t);
+  await setFeishu({ ...useRoster(), loseCreateAck: true });
   const batch = await reports.resume({ id });
   assert.equal(batch.result.detailSync?.status, 'recoverable');
   assert.match(batch.result.error, /未返回有效回执/);
   assert.deepEqual((await reports.latest(id)).result.detailSync, { status: 'recoverable' });
 
   const recovered = await reports.resume({ id });
-  assert.deepEqual(recovered.result.detailSync, { status: 'verified', table: 'new-week', verifiedRows: 1 });
+  assert.equal(recovered.result.detailSync.status, 'verified');
+  assert.equal(recovered.result.detailSync.table, 'new-week');
+  assert.equal(recovered.result.detailSync.verifiedRows, 1);
   assert.equal(recovered.result.added, 1);
   const feishu = await getFeishu();
   assert.equal(feishu.requests.filter(({ command }) => command === 'record-batch-create').length, 1);

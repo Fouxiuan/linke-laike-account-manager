@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,7 @@ export function baseId(input) {
   throw new WeeklyError('请输入飞书多维表格的 Base 链接');
 }
 
-function worker(job, rpc, timeout, signal) {
+export function worker(job, rpc, timeout, signal) {
   const proc = spawn(process.env.WEEKLY_PYTHON || 'python', ['-u', join(scripts, 'worker.py')], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, PYTHONPATH: [join(scripts, '../..', '.local', 'weekly-python'), process.env.PYTHONPATH]
@@ -101,7 +101,7 @@ export async function downloadAccount(browser, account, job, directory, received
   let listing = null;
   let generation = 0;
   const observe = async (_event, method, params) => {
-    if (method === 'Network.responseReceived') {
+    if (!job.cooperation && method === 'Network.responseReceived') {
       const url = new URL(params.response.url);
       if (/(?:^|\.)life-partner\.cn$/.test(url.hostname) && url.pathname === '/data/life_partner/center/merchant/v3/list_panel' &&
           params.response.status === 200) merchantRequests.add(params.requestId);
@@ -156,18 +156,33 @@ export async function downloadAccount(browser, account, job, directory, received
   };
   try {
     if (!job.checkPeriod) await mkdir(directory, { recursive: true });
-    return await worker({ mode: 'export', account: account.id, start: job.start, end: job.end, knownFile: job.knownFile, checkPeriod: job.checkPeriod }, async msg => {
+    return await worker({ mode: 'export', account: account.id, start: job.start, end: job.end, knownFile: job.knownFile,
+      checkPeriod: job.checkPeriod, cooperation: job.cooperation }, async msg => {
       if (msg.kind === 'resetCount') { merchantRequests.clear(); countsReady = false; return true; }
       if (msg.kind === 'countsReady') return countsReady;
       if (msg.kind === 'resetRecords') { generation++; listingRequests.clear(); listing = null; return true; }
       if (msg.kind === 'records') return listing?.map(row => row.name) ?? null;
       if (msg.kind === 'verify') { await verifyLogin(() => browser.verify()); return true; }
+      if (job.cooperation && msg.kind === 'cooperationStage') return true;
+      if (job.cooperation && msg.kind === 'markCooperationExport') {
+        await writeFile(join(directory, '服务中合作导出待核验.json'),
+          JSON.stringify({ account: account.id, date: today(), startedAt: new Date().toISOString() }), { flag: 'wx' });
+        return true;
+      }
+      if (job.cooperation && msg.kind === 'reload') { contents.reload(); return true; }
+      if (job.cooperation && msg.kind === 'escapeCooperationRecords') {
+        for (const type of ['keyDown', 'keyUp']) await contents.debugger.sendCommand('Input.dispatchKeyEvent', {
+          type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27,
+        });
+        return true;
+      }
       if (msg.kind === 'arm') {
         const name = msg.filename.endsWith('.xlsx') ? msg.filename : `${msg.filename}.xlsx`;
-        if (!/^商家列表[\d_ -]+\.xlsx$/u.test(name) || !Number.isSafeInteger(msg.count) || msg.count < 0) {
+        const pattern = job.cooperation ? /^服务中合作明细\d{8}\.xlsx$/u : /^商家列表[\d_ -]+\.xlsx$/u;
+        if (!pattern.test(name) || !Number.isSafeInteger(msg.count) || msg.count < 0) {
           throw new WeeklyError('导出文件名或商家数异常');
         }
-        const matching = listing?.filter(row => row.name === name.slice(0, -5));
+        const matching = job.cooperation ? null : listing?.filter(row => row.name === name.slice(0, -5));
         const link = matching?.length === 1 && matching[0].url;
         const fromListing = typeof link === 'string' && link.startsWith('https://');
         arm = { name, count: msg.count, link: fromListing ? link : msg.link };
@@ -249,8 +264,10 @@ function belongsToRoster(job, snapshot, original) {
 }
 
 export class WeeklyReports {
-  constructor(accounts, browser, storage, stateDir, { collect = downloadAccount } = {}) {
-    Object.assign(this, { accounts, browser, storage, stateDir, collect });
+  constructor(accounts, browser, storage, stateDir, {
+    collect = downloadAccount, collectCooperation = downloadAccount, combineCooperation = worker,
+  } = {}) {
+    Object.assign(this, { accounts, browser, storage, stateDir, collect, collectCooperation, combineCooperation });
     this.busy = false;
   }
 
@@ -264,6 +281,7 @@ export class WeeklyReports {
   async latest(batchId) {
     const job = await this.storage.read(batchId ? `weekly-batch:${assertAccountId(batchId)}` : 'weekly-last');
     if (!job) return null;
+    if (job.excelOnly) return job;
     const { files, start, end, id, accounts, root, base } = job;
     const window = publicationWindow();
     const eligible = start === window.start && end === window.end;
@@ -318,7 +336,7 @@ export class WeeklyReports {
   }
 
   async publications() {
-    const bases = new Set((await this.history()).map(item => item.base));
+    const bases = new Set((await this.history()).map(item => item.base).filter(Boolean));
     const states = await Promise.all([...bases].map(base => this.publicationStatus({ base })));
     return states.filter(Boolean);
   }
@@ -561,16 +579,17 @@ export class WeeklyReports {
     return this.locked(async () => {
       const { start, end } = input;
       const range = period(start, end);
-      const base = baseId(input.base);
+      const excelOnly = input.excelOnly === true;
+      const base = excelOnly ? '' : baseId(input.base);
       const ids = [...new Set(input.ids.map(assertAccountId))];
       const cards = await this.accounts.list();
       const accounts = ids.map(id => cards.find(card => card.id === id));
       if (!root || !accounts.length || accounts.some(card => card?.platform !== 'linke')) {
         throw new WeeklyError('请选择数据目录和可访问的林客账号');
       }
-      const job = { id: randomUUID(), base, start, end, collected: today(), root,
+      const job = { id: randomUUID(), base, start, end, collected: today(), root, ...(excelOnly ? { excelOnly: true } : {}),
         accounts: accounts.map(({ id, displayName }) => ({ id, displayName })), files: [], choices: {} };
-      if (completeWeek(start, end)) job.rosterVersion = (await this.freezeRoster(job)).version;
+      if (!excelOnly && completeWeek(start, end)) job.rosterVersion = (await this.freezeRoster(job)).version;
       await this.save(job);
       const history = await this.history();
       await this.storage.write('weekly-history', [{ id: job.id, base, start, end, collected: job.collected }, ...history]);
@@ -589,16 +608,24 @@ export class WeeklyReports {
           }, controller.signal);
           const inspected = await worker({ mode: 'inspect', ...result, strictSummary: Boolean(job.rosterVersion) }, null, 120_000);
           Object.assign(entry, result, inspected, { collectedAt: entry.collectedAt || new Date().toISOString() });
+          {
+            const cooperation = await this.collectCooperation(this.browser, account, { ...job, cooperation: true },
+              directory, () => {}, controller.signal);
+            entry.cooperation = { ...cooperation, date: today() };
+            if (cooperation.file) entry.cooperation.hash = await digest(cooperation.file);
+            entry.combined = await this.combineCooperation({ mode: 'combine-cooperation', start, end,
+              merchant: entry, cooperation: entry.cooperation, directory }, null, 120_000, controller.signal);
+          }
         } catch (error) {
           if (error.code === 'WEEKLY_LOGIN_UNAVAILABLE') entry.failure = 'login-unavailable';
-          entry.error = error instanceof WeeklyError ? error.message : '内置账号身份或页面未能验证，请检查登录状态';
+          entry.error = error instanceof WeeklyError ? error.message : '导出或合并失败，请核对账号、页面和原件';
         } finally {
           this.exportController = null;
           await this.save(job);
         }
         if (controller.signal.aborted) return { ...await this.latest(), takenOver: account.displayName };
       }
-      return this.upload(job);
+      return excelOnly ? this.latest(job.id) : this.upload(job);
     });
   }
 
@@ -606,6 +633,7 @@ export class WeeklyReports {
     return this.locked(async () => {
       const job = await this.storage.read(`weekly-batch:${assertAccountId(id)}`);
       if (!job || job.id !== id) throw new WeeklyError('批次已改变，请刷新');
+      if (job.excelOnly) throw new WeeklyError('此批次仅导出 Excel，不能同步飞书');
       return this.upload(job, { choices, choiceEvidence,
         confirmedMissing: confirmedMissing === true && job.result?.error?.startsWith('上次新增回执不确定') });
     });

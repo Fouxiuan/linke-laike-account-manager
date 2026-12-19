@@ -38,7 +38,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
     if (open) api.lastReport().then(last => {
       setJob(last);
       setRoster(null);
-      if (last) { setRoot(last.root); setBase(last.base); }
+      if (last) { setRoot(last.root); if (last.base) setBase(last.base); }
     }).catch(error => setError(error.message));
     if (open) api.reportHistory().then(setHistory).catch(error => setError(error.message));
     if (open) api.reportPublications().then(setPublications).catch(error => setError(error.message));
@@ -66,13 +66,13 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       setRosterBusy(false);
     }
   }
-  async function run(resume, confirmedMissing = false) {
+  async function run(resume, confirmedMissing = false, excelOnly = false) {
     setBusy(true); setError('');
     try {
       const result = resume ? await api.resumeReport({ id: job.id, confirmedMissing,
         choices: Object.fromEntries(selectedChoices.map(({ merchant }) => [merchant, choices[merchant].account])),
         choiceEvidence: Object.fromEntries(selectedChoices.map(({ merchant, evidence }) => [merchant, evidence])),
-      }) : await api.report({ ids, start, end, base });
+      }) : await api.report({ ids, start, end, base, excelOnly });
       setJob(result); setChoices({});
       if (result.takenOver) onTakeOver(result.takenOver);
       setHistory(await api.reportHistory());
@@ -141,8 +141,12 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
           </Space>}
       </section>}
       <Space><Button disabled={busy} onClick={async () => { try { setRoot(await api.directory() || ''); } catch (error) { setError(error.message); } }}>选择数据目录</Button>{root}</Space>
-      <Button type="primary" loading={busy} disabled={rosterBusy || !ids.length || !root || !base || !start || !end || end < start}
-        onClick={() => run(false)}>导出全部商家并同步飞书</Button>
+      <Space wrap>
+        <Button type="primary" loading={busy} disabled={rosterBusy || !ids.length || !root || !start || !end || end < start}
+          onClick={() => run(false, false, true)}>仅导出合并 Excel</Button>
+        <Button loading={busy} disabled={rosterBusy || !ids.length || !root || !base || !start || !end || end < start}
+          onClick={() => run(false)}>导出全部商家并同步飞书</Button>
+      </Space>
       {error && <Alert type="error" message={error} />}
       {publications.map(({ publicationId, scope, status, missing }) => <Alert key={publicationId}
         type={status === '已发布' ? 'success' : 'warning'}
@@ -165,7 +169,14 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
       {history.length > 1 && <Select aria-label="历史运行批次" value={job?.id} disabled={rosterBusy} onChange={async id => {
         try { setJob(await api.reportBatch({ id })); setChoices({}); } catch (error) { setError(error.message); }
       }} options={history.map(item => ({ value: item.id, label: `${item.start} 至 ${item.end} · ${item.id.slice(0, 8)}` }))} />}
-      {job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
+      {job?.excelOnly ? <section><h3>{job.start} 至 {job.end} Excel 导出结果</h3>
+        {job.accounts.map(account => {
+          const entry = job.files.find(file => file.id === account.id);
+          return <p key={account.id}>{account.displayName} {entry?.combined ?
+            `${entry.combined.rows} 行，匹配合作 ${entry.combined.matched} 家。 ${entry.combined.file}` :
+            entry?.error || '尚无合并原件'}</p>;
+        })}
+      </section> : job && <section><h3>{job.start} 至 {job.end} 运行结果</h3>
         <p>当前发布窗口（北京时间）{job.publicationWindow.start} 至 {job.publicationWindow.end}
           {' · '}{job.publicationWindow.eligible ? '本批符合发布期次' : '本批仅同步明细'}</p>
         {job.summary?.action === 'blocked' && <Alert type="warning" message={job.summary.message} />}
@@ -209,6 +220,7 @@ export default function WeeklyPanel({ open, onClose, accounts, refresh, onTakeOv
             {' '}{file?.error || job.result?.invalidFiles?.[account.id]} {file?.file}</p>;
         })}
         {job.result && <p>合并 {job.result.unique} 家，待处理冲突 {job.result.conflicts.length} 家，飞书新增 {job.result.added} 行，更新 {job.result.updated} 行。</p>}
+        {job.result?.detailSync?.rosterRows != null && <p>周表名册 {job.result.detailSync.rosterRows} 行，已核验匹配 {job.result.detailSync.verifiedRows} 行，本次未匹配 {job.result.detailSync.unmatchedRows} 行，未写入的合并商家 {job.result.detailSync.skippedSources} 家。</p>}
         <p>明细同步 · {job.result?.detailSync?.status === 'verified' ? '已回读核验' :
           job.result?.detailSync?.status === 'recoverable' ? '待恢复' : '尚未回读核验'}</p>
         {job.result?.error && <Alert type="error" message={job.result.error} />}

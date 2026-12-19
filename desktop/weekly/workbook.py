@@ -26,6 +26,13 @@ FIELDS = {
     "达人预估佣金（视频种草成交）", "扫码支付GMV",
 }
 
+EXTENDED_FIELDS = {"新增内容数", "新增商品数", "是否上团", "是否开通出单宝",
+                   "直播场次数", "直播看播量", "视频投稿数", "视频播放量"}
+FIELDS |= EXTENDED_FIELDS
+TEXT_FIELDS = {ID, "商家名称", "行业", "合作模式", "类目", "归属城市", "商家分层", "跟进人", "跟进人ID"} | {
+    name for name in FIELDS if name.startswith("是否")
+}
+
 
 def read_original(original, *, summary=False):
     data = Path(original["file"]).read_bytes()

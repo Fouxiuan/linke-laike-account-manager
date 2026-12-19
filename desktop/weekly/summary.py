@@ -1,12 +1,11 @@
 import re
 from collections import Counter, defaultdict
 
-from feishu import normalize_name, same_cell
+from feishu import CLAIM_ID, MASTER_NAME, ROSTER_FIELDS, normalize_name, roster_master, same_cell
 from workbook import SUMMARY_FIELDS, cell, merge_exports, read_original
 
 
 STORE_ID = "门店ID"
-MASTER_NAME = "门店名字"
 SUMMARY_NAME = "门店名称"
 PERIOD = "统计区间"
 STATUS = "门店数据状态"
@@ -56,7 +55,10 @@ def summary_targets(base, detail_table):
     if len(summaries) != 1:
         raise ValueError("无法唯一定位「周数据最新汇总」")
     summary_table = summaries[0]
-    operator = field_schema(base, detail_table).get("运营", {})
+    detail_fields = field_schema(base, detail_table)
+    if set(ROSTER_FIELDS) <= detail_fields.keys():
+        return roster_master(base), summary_table
+    operator = detail_fields.get("运营", {})
     master_table = operator.get("from")
     if (operator.get("type") != "lookup" or master_table in (summary_table, detail_table)
             or master_table not in {block["id"] for block in tables}):
@@ -80,7 +82,11 @@ def preview_summary(base, job):
         raise ValueError("汇总缺少必要的门店标识或指标字段")
     if any(schema[field]["type"] != "text" for field in (SUMMARY_NAME, STORE_ID)):
         raise ValueError("汇总门店名称及门店ID须为文本列")
-    masters = dict(base.records(master_table, [MASTER_NAME, *([STORE_ID] if STORE_ID in master_schema else [])]))
+    master_id = CLAIM_ID if CLAIM_ID in master_schema else STORE_ID
+    masters = dict(base.records(master_table, [MASTER_NAME, *([master_id] if master_id in master_schema else [])]))
+    if master_id == CLAIM_ID:
+        masters = {record: {MASTER_NAME: row.get(MASTER_NAME), STORE_ID: row.get(CLAIM_ID)}
+                   for record, row in masters.items() if name_key(row.get(MASTER_NAME))}
     existing = dict(base.records(summary_table, list(schema)))
     managed_schema = {field: schema.get(field) for field in MANAGED}
     for field in (PERIOD, STATUS):

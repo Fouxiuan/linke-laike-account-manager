@@ -28,12 +28,16 @@ if (process.argv[2] === 'base') {
       break;
     case 'table-create':
       assert.equal(body, null);
-      assert.equal(flag('--name'), '周数据发布记录');
-      assert.ok(!state.rows.publications);
-      state.fields.publications = JSON.parse(flag('--fields'));
-      state.rows.publications = {};
-      state.blocks.push({ id: 'publications', name: flag('--name'), type: 'table' });
-      data = { table_id: 'publications' };
+      {
+        const name = flag('--name');
+        assert.match(name, /^(周数据发布记录|\d{4}-\d{4}周数据)$/);
+        const createdTable = name === '周数据发布记录' ? 'publications' : 'new-week';
+        assert.ok(!state.rows[createdTable]);
+        state.fields[createdTable] = JSON.parse(flag('--fields'));
+        state.rows[createdTable] = {};
+        state.blocks.push({ id: createdTable, name, type: 'table' });
+        data = { table_id: createdTable };
+      }
       break;
     case 'field-create':
       assert.equal(table, 'summary');
